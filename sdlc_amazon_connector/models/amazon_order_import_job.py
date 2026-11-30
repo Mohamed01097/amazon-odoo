@@ -14,6 +14,7 @@ _logger = logging.getLogger(__name__)
 
 EGYPT_MARKETPLACE_ID = 'ARBP9OOSHTCHU'
 MAX_INVALID_BEFORE_RETRIES = 3
+MAX_PAGINATION_RETRIES = 3
 
 
 class AmazonRateLimitDeferred(Exception):
@@ -115,6 +116,12 @@ class AmazonOrderImportJob(models.Model):
     date_bound_retry_count = fields.Integer(default=0)
 
     last_processed_order_id = fields.Char()
+    last_processed_purchase_date = fields.Datetime(
+        help="PurchaseDate of the last order successfully processed by this job. "
+             "Used to resume searchOrders from a fresh cursor (no NextToken) if "
+             "Amazon's pagination token expires mid-run.",
+    )
+    pagination_retry_count = fields.Integer(default=0)
     last_error_code = fields.Char()
     last_error_message = fields.Text()
     error_message = fields.Text()
@@ -260,6 +267,9 @@ class AmazonOrderImportJob(models.Model):
             if self._is_unsafe_before_invalid_input(exc):
                 self._handle_invalid_before(exc)
                 return False
+            if self._is_expired_pagination_token_error(exc):
+                self._handle_expired_pagination_token(exc)
+                return False
             self._mark_failed(AmazonAPI.format_exception(exc))
             return False
         except Exception as exc:
@@ -302,6 +312,9 @@ class AmazonOrderImportJob(models.Model):
             batch_sale_orders_created += 1 if result.get('sale_order_created') else 0
             batch_sale_orders_skipped += 1 if result.get('sale_order_skipped') else 0
             self.last_processed_order_id = result.get('amazon_order_id') or amazon_order_id
+            purchase_date = _amazon_datetime_to_odoo(order_data.get('PurchaseDate'))
+            if purchase_date:
+                self.last_processed_purchase_date = purchase_date
 
         update_vals = {
             'total_processed': self.total_processed + batch_processed,
@@ -643,6 +656,58 @@ class AmazonOrderImportJob(models.Model):
                 or 'systematic delay' in message_lower
                 or 'data retrieval' in message_lower
             )
+        )
+
+    def _is_expired_pagination_token_error(self, exc):
+        response = getattr(exc, 'response', None)
+        if response is None or response.status_code != 400:
+            return False
+        code, message = self._amazon_error_code_message(exc)
+        message_lower = (message or '').lower()
+        return (
+            code == 'InvalidInput'
+            and 'token' in message_lower
+            and 'expired' in message_lower
+        )
+
+    def _handle_expired_pagination_token(self, exc):
+        """A capped/continuation job can sit long enough between runs that
+        Amazon's NextToken expires before it is used. Rather than fail the
+        job, drop the token and restart searchOrders as a fresh query from
+        the last successfully processed order's PurchaseDate (idempotent
+        re-import of that boundary order is harmless)."""
+        code, message = self._amazon_error_code_message(exc)
+        diagnostic = AmazonAPI.format_exception(exc)
+        retry_count = self.pagination_retry_count + 1
+        resume_from = self.last_processed_purchase_date or self.date_from
+        self.write({
+            'next_token': False,
+            'date_from': resume_from,
+            'pagination_retry_count': retry_count,
+            'last_error_code': code or 'InvalidInput',
+            'last_error_message': message or diagnostic,
+        })
+        if retry_count > MAX_PAGINATION_RETRIES:
+            self._mark_failed(diagnostic)
+            return
+
+        self.write({
+            'state': 'running',
+            'next_run_at': fields.Datetime.now() + timedelta(minutes=1),
+            'error_message': self._merge_error(
+                "Amazon's pagination token expired mid-run. Restarting searchOrders "
+                "from %s instead of the stale NextToken. Retry %d/%d. Amazon message: %s"
+                % (resume_from, retry_count, MAX_PAGINATION_RETRIES, message or diagnostic)
+            ),
+        })
+        if self.sync_log_id:
+            self.sync_log_id.write({
+                'summary': self._summary(),
+                'error_message': self.error_message,
+            })
+        _logger.warning(
+            "Amazon order import job %s: pagination token expired, resuming from %s (retry %d/%d).",
+            self.id, resume_from, retry_count, MAX_PAGINATION_RETRIES,
         )
 
     def _handle_invalid_before(self, exc):
