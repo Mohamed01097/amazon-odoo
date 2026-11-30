@@ -12,6 +12,7 @@ from . import test_fba_removal_disposal
 from . import test_fba_reimbursements
 from . import test_settlement_payout
 from . import test_settlement_accounting
+from . import test_settlement_flat_file_fixes
 from . import test_payout_clearing
 from . import test_orders_api_v2026
 from . import test_orders_import_hardening

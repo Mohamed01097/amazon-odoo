@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections import defaultdict
-from datetime import timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from dateutil import parser as date_parser
@@ -42,6 +42,17 @@ ACCOUNT_FIELD_BY_CATEGORY = {
     'other_debit': 'amazon_other_debit_account_id',
 }
 INVOICE_FINANCIAL_CATEGORIES = {'sale', 'refund', 'promotion', 'tax', 'shipping'}
+# Amazon Egypt's V2 flat file reports dates as DD.MM.YYYY (optionally with a
+# time part), never ISO. dateutil.parse with no hint reads that as MM.DD and
+# dayfirst=True would instead corrupt the ISO timestamps used elsewhere
+# (settlement-start-date/settlement-end-date arrive as ISO 8601), so this
+# format is matched explicitly and everything else is left to dateutil.
+SETTLEMENT_DMY_DATE_RE = re.compile(
+    r'^(?P<day>\d{2})\.(?P<month>\d{2})\.(?P<year>\d{4})'
+    r'(?:[ T](?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})'
+    r'\s*(?:Z|UTC)?)?$',
+    re.IGNORECASE,
+)
 
 
 class AmazonSettlementReport(models.Model):
@@ -133,6 +144,18 @@ class AmazonSettlementReport(models.Model):
     currency_mismatch = fields.Boolean(readonly=True, index=True)
     parsing_error_count = fields.Integer(readonly=True)
     parsing_error_log = fields.Text(readonly=True)
+    raw_row_count = fields.Integer(
+        readonly=True,
+        help='Raw data rows for this settlement-id found in the flat file, '
+             'before excluding the header summary row and per-order '
+             'TransactionTotalAmount control rows. Compare against line_count '
+             '+ control_row_count to spot unexpected drops.',
+    )
+    control_row_count = fields.Integer(
+        readonly=True,
+        help='Raw rows excluded as non-financial control rows (settlement '
+             'summary echo, TransactionTotalAmount), not counted in line_count.',
+    )
 
     report_id = fields.Char('Amazon Report ID', readonly=True, copy=False, index=True)
     report_document_id = fields.Char(readonly=True, copy=False, index=True)
@@ -802,8 +825,19 @@ class AmazonSettlementReport(models.Model):
     def _datetime(self, value):
         if not value:
             return False
+        text = str(value).strip()
+        match = SETTLEMENT_DMY_DATE_RE.match(text)
+        if match:
+            parts = match.groupdict()
+            try:
+                return datetime(
+                    int(parts['year']), int(parts['month']), int(parts['day']),
+                    int(parts['hour'] or 0), int(parts['minute'] or 0), int(parts['second'] or 0),
+                )
+            except ValueError as exc:
+                raise ValidationError(_('Amazon returned an invalid settlement date: %s', value)) from exc
         try:
-            result = date_parser.parse(str(value))
+            result = date_parser.parse(text)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError(_('Amazon returned an invalid settlement date: %s', value)) from exc
         if result.tzinfo:
@@ -948,7 +982,24 @@ class AmazonSettlementReport(models.Model):
 
             dimension_counts = defaultdict(int)
             seen_keys = set()
+            control_row_count = 0
             for row_number, row in settlement_rows:
+                # Amazon's V2 flat file repeats the settlement header (dates,
+                # total-amount) on a leading summary row that carries no
+                # transaction data at all. It is header data, not a financial
+                # line. Note: amount-type 'TransactionTotalAmount' is NOT a
+                # control/duplicate total in general — e.g. ServiceFee /
+                # 'Cost of Advertising' rows use that amount-type for their
+                # real (only) charge amount, so it must not be skipped.
+                is_summary_row = (
+                    row.get('amount') in (None, '')
+                    and row.get('amount-type') in (None, '')
+                    and row.get('amount-description') in (None, '')
+                    and row.get('transaction-type') in (None, '')
+                )
+                if is_summary_row:
+                    control_row_count += 1
+                    continue
                 try:
                     with self.env.cr.savepoint():
                         if row.get('_extra_fields'):
@@ -1006,6 +1057,8 @@ class AmazonSettlementReport(models.Model):
                 'parsing_error_count': len(errors),
                 'parsing_error_log': '\n'.join(errors)[-10000:] or False,
                 'currency_mismatch': any('currency' in str(error).lower() for error in errors),
+                'raw_row_count': len(settlement_rows),
+                'control_row_count': control_row_count,
             })
             settlement._recompute_reconciliation()
             imported |= settlement
@@ -1029,8 +1082,14 @@ class AmazonSettlementReport(models.Model):
             ('report_id', '=', self.id), ('line_key', '=', line_key),
         ], limit=1)
         if not line:
+            # Legacy fallback: only reuse a line written by an EARLIER import.
+            # A line already written during this same import is a different
+            # row of this report (e.g. two refund postings of one order
+            # item), and reusing it would silently overwrite the first row,
+            # losing it from the settlement.
             legacy = line_model.search([
                 ('report_id', '=', self.id),
+                ('last_seen_sync_token', '!=', sync_token),
                 ('order_id_ref', '=', row.get('order-id') or ''),
                 ('transaction_type', '=', row.get('transaction-type') or ''),
                 ('amount_type', '=', row.get('amount-type') or ''),
@@ -1149,6 +1208,7 @@ class AmazonSettlementReportLine(models.Model):
         ('storage', 'Storage Fee'),
         ('shipping_service', 'Shipping / Service Fee'),
         ('refund_administration', 'Refund Administration Fee'),
+        ('advertising', 'Advertising (PPC)'),
         ('other_amazon_fee', 'Other Amazon Fee'),
     ], index=True)
 
@@ -1200,10 +1260,18 @@ class AmazonSettlementReportLine(models.Model):
 
         if 'reimburse' in text:
             return 'reimbursement', False
+        if 'seller reward' in text:
+            return ('other_credit' if amount >= 0 else 'other_debit'), False
         if promotion_id or 'promotion' in amount_group or 'promotion' in detail:
             return 'promotion', False
         if 'adjust' in transaction or 'adjust' in amount_group:
             return 'adjustment', False
+        if 'advertis' in text:
+            # E.g. transaction-type=ServiceFee, amount-type=TransactionTotalAmount,
+            # amount-description='Cost of Advertising': the PPC spend IS the
+            # charge amount here, not a duplicate order total, so it must be
+            # imported and categorized, not skipped as a control row.
+            return 'amazon_fee', 'advertising'
         fee_evidence = (
             'fee' in amount_group or 'fee' in detail
             or any(token in detail for token in ('commission', 'referral'))
@@ -1211,7 +1279,7 @@ class AmazonSettlementReportLine(models.Model):
         if fee_evidence:
             if any(token in detail for token in ('commission', 'referral')):
                 fee_category = 'referral_commission'
-            elif 'storage' in detail:
+            elif 'storage' in detail or 'storage' in amount_group:
                 fee_category = 'storage'
             elif 'refund' in detail:
                 fee_category = 'refund_administration'
