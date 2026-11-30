@@ -38,14 +38,30 @@ class AmazonDashboardController(http.Controller):
         Order = env['amazon.sale.order']
         Product = env['amazon.product']
 
+        if instance_id:
+            instance = env['amazon.instance'].browse(int(instance_id)).exists()
+            currency = (instance.company_id.currency_id if instance else False) or env.company.currency_id
+        else:
+            currency = env.company.currency_id
+        currency_payload = {
+            'symbol': currency.symbol or currency.name,
+            'position': currency.position,
+            'decimal_places': currency.decimal_places,
+            'name': currency.name,
+        }
+
         period_domain = od + [('purchase_date', '>=', start_date), ('purchase_date', '<=', end_date)]
         period_orders = Order.search(period_domain)
         tomorrow = today + timedelta(days=1)
         orders_today = Order.search_count(od + [('purchase_date', '>=', today.isoformat()), ('purchase_date', '<', tomorrow.isoformat())])
         total_orders = Order.search_count(od)
 
-        revenue_period = sum(period_orders.mapped('order_total'))
-        avg_order = revenue_period / len(period_orders) if period_orders else 0
+        # Cancelled orders never generate revenue; excluded here and from
+        # every other revenue figure below (daily/weekly/top products).
+        revenue_orders = period_orders.filtered(lambda o: o.order_status != 'Canceled')
+        revenue_period = sum(revenue_orders.mapped('order_total'))
+        avg_order = revenue_period / len(revenue_orders) if revenue_orders else 0
+        currency_mismatch = len(set(revenue_orders.mapped('currency_id.id'))) > 1
 
         # Pending/Shipped/Cancelled are scoped to the same selected period as
         # "Orders (Period)" and the status-distribution chart, so all three
@@ -79,13 +95,19 @@ class AmazonDashboardController(http.Controller):
             avg_health = round(sum(healths.mapped('health_score')) / len(healths))
 
         daily_sales = []
-        for i in range(min(days, 90)):
-            d = today - timedelta(days=days - 1 - i)
+        shown_days = min(days, 90)
+        for i in range(shown_days):
+            # Always the most recent `shown_days` days of the period, not the
+            # oldest: for a period longer than 90 days, offsetting from
+            # `days` instead of `shown_days` silently showed the tail end of
+            # the range furthest from today.
+            d = today - timedelta(days=shown_days - 1 - i)
             day_orders = Order.search(od + [
                 ('purchase_date', '>=', d.isoformat()),
                 ('purchase_date', '<', (d + timedelta(days=1)).isoformat()),
             ])
-            daily_sales.append({'date': d.isoformat(), 'orders': len(day_orders), 'revenue': sum(day_orders.mapped('order_total'))})
+            day_revenue_orders = day_orders.filtered(lambda o: o.order_status != 'Canceled')
+            daily_sales.append({'date': d.isoformat(), 'orders': len(day_orders), 'revenue': sum(day_revenue_orders.mapped('order_total'))})
 
         status_dist = {}
         for s in ['Pending', 'Unshipped', 'Shipped', 'Canceled']:
@@ -100,7 +122,7 @@ class AmazonDashboardController(http.Controller):
         # shipping_price - promotion_discount) alongside quantity, since a
         # units-only ranking was the main client complaint on this chart.
         product_sales = {}
-        for order in period_orders:
+        for order in revenue_orders:
             for line in order.order_line_ids:
                 key = line.sku or line.title or 'Unknown'
                 name = line.title or line.sku or 'Unknown'
@@ -118,7 +140,8 @@ class AmazonDashboardController(http.Controller):
             ws = today - timedelta(weeks=weeks - 1 - w, days=today.weekday())
             we = ws + timedelta(days=7)
             wk_orders = Order.search(od + [('purchase_date', '>=', ws.isoformat()), ('purchase_date', '<', we.isoformat())])
-            weekly_revenue.append({'week': ws.strftime('%d/%m'), 'revenue': sum(wk_orders.mapped('order_total')), 'orders': len(wk_orders)})
+            wk_revenue_orders = wk_orders.filtered(lambda o: o.order_status != 'Canceled')
+            weekly_revenue.append({'week': ws.strftime('%d/%m'), 'revenue': sum(wk_revenue_orders.mapped('order_total')), 'orders': len(wk_orders)})
 
         recent_syncs = []
         SyncLog = env['amazon.sync.log']
@@ -134,10 +157,12 @@ class AmazonDashboardController(http.Controller):
             })
 
         return {
+            'currency': currency_payload,
             'kpis': {
                 'orders_today': orders_today, 'orders_period': len(period_orders),
                 'total_orders': total_orders, 'revenue_period': round(revenue_period, 2),
                 'avg_order_value': round(avg_order, 2),
+                'currency_mismatch': currency_mismatch,
                 'pending_orders': pending_orders, 'shipped_orders': shipped_orders,
                 'cancelled_orders': cancelled_orders,
                 'total_products': total_products, 'low_stock': low_stock, 'out_of_stock': out_of_stock,

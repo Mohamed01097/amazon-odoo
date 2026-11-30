@@ -292,7 +292,11 @@ Return ONLY valid JSON:
             country=self.shipping_country_code or 'N/A',
             products=products,
             total=self.order_total,
-            currency=self.currency_id.name if self.currency_id else 'INR',
+            currency=(
+                self.currency_id.name
+                or (self.instance_id.company_id.currency_id.name if self.instance_id.company_id else False)
+                or 'EGP'
+            ),
             customer=self.customer_name or 'N/A',
             est_delivery=self.estimated_delivery_date or 'Not set',
             delivery_status=self.delivery_status or 'pending',
