@@ -473,6 +473,148 @@ class AmazonFbaBulkBoxWizard(models.TransientModel):
         )
 
 
+class AmazonFbaPackingGroupOneBoxWizard(models.TransientModel):
+    """Create exactly one carton holding every item of a packing group at
+    its full Amazon-expected quantity, asking for dimensions/weight once.
+
+    This exists because amazon.fba.bulk.box.wizard is scoped to a single
+    MSKU: packing a group with N distinct items still needs N separate
+    wizard runs today. Amazon decides how many packing groups a shipment
+    gets and requires contentInformationSource = BOX_CONTENT_PROVIDED for
+    every box (see _prepare_packing_information_payload), so one box per
+    group is the practical floor for manual entry; this wizard reaches it
+    in a single step instead of one step per item.
+    """
+    _name = 'amazon.fba.packing.group.one.box.wizard'
+    _description = 'Amazon FBA Single Box Per Packing Group'
+
+    inbound_shipment_id = fields.Many2one(
+        'amazon.inbound.shipment', required=True, readonly=True, ondelete='cascade',
+    )
+    packing_option_id = fields.Many2one(
+        'amazon.fba.packing.option', required=True, readonly=True, ondelete='cascade',
+    )
+    packing_group_id = fields.Many2one(
+        'amazon.fba.packing.group', required=True, readonly=True,
+        domain="[('packing_option_id', '=', packing_option_id)]",
+    )
+    item_count = fields.Integer(compute='_compute_item_count')
+    length = fields.Float(required=True, digits=(16, 4))
+    width = fields.Float(required=True, digits=(16, 4))
+    height = fields.Float(required=True, digits=(16, 4))
+    dimension_unit = fields.Selection([
+        ('CM', 'Centimeters'),
+        ('IN', 'Inches'),
+    ], required=True, default='CM')
+    weight = fields.Float(required=True, digits=(16, 4))
+    weight_unit = fields.Selection([
+        ('KG', 'Kilograms'),
+        ('LB', 'Pounds'),
+    ], required=True, default='KG')
+    replace_existing = fields.Boolean(
+        string='Replace Existing Boxes For This Group',
+        help="Remove this packing group's existing local boxes before creating the single box.",
+    )
+
+    @api.depends('packing_group_id.item_ids')
+    def _compute_item_count(self):
+        for wizard in self:
+            wizard.item_count = len(wizard.packing_group_id.item_ids)
+
+    @api.constrains('length', 'width', 'height', 'weight')
+    def _check_positive_values(self):
+        for wizard in self:
+            if wizard.length <= 0 or wizard.width <= 0 or wizard.height <= 0 or wizard.weight <= 0:
+                raise ValidationError(_("Box dimensions and weight must be greater than zero."))
+
+    def _validate_generation_scope(self):
+        self.ensure_one()
+        shipment = self.inbound_shipment_id
+        option = self.packing_option_id
+        group = self.packing_group_id
+        selected = shipment.packing_option_ids.filtered('selected')
+        if option.inbound_shipment_id != shipment:
+            raise UserError(_("The packing option does not belong to this inbound shipment."))
+        if len(selected) != 1 or selected != option:
+            raise UserError(_("A single box can only be created for the selected packing option."))
+        if shipment.state != 'packing_confirmed' or shipment.packing_confirmation_status != 'success':
+            raise UserError(_("Confirm the Amazon packing option before creating box information."))
+        if option.status != 'ACCEPTED':
+            raise UserError(_("The selected packing option must have Amazon status ACCEPTED."))
+        if group.packing_option_id != option:
+            raise UserError(_("The packing group does not belong to the selected packing option."))
+        if not group.item_ids:
+            raise UserError(_("Packing group %s has no items.", group.amazon_packing_group_id))
+        unmapped = group.item_ids.filtered(lambda item: not item.amazon_product_id)
+        if unmapped:
+            raise UserError(_(
+                "Every item in packing group %(group)s must be mapped to an Amazon Product first. "
+                "Unmapped MSKU(s): %(skus)s.",
+                group=group.amazon_packing_group_id,
+                skus=', '.join(unmapped.mapped('msku')),
+            ))
+
+    def _existing_group_boxes(self):
+        self.ensure_one()
+        group_id = (self.packing_group_id.amazon_packing_group_id or '').strip()
+        return self.packing_option_id.box_ids.filtered(
+            lambda box: (box.amazon_packing_group_id or '').strip() == group_id
+        )
+
+    def _next_box_number(self):
+        self.ensure_one()
+        max_number = 0
+        for box_id in self.packing_option_id.box_ids.mapped('amazon_box_id'):
+            value = (box_id or '').strip()
+            if value.startswith('BOX-') and value[4:].isdigit():
+                max_number = max(max_number, int(value[4:]))
+        return max_number + 1
+
+    def action_generate_single_box(self):
+        self.ensure_one()
+        self._validate_generation_scope()
+        self.inbound_shipment_id._check_inbound_manager_access()
+        self.inbound_shipment_id._lock_phase3_workflow()
+
+        existing = self._existing_group_boxes()
+        if existing:
+            if not self.replace_existing:
+                raise UserError(_(
+                    "Packing group %s already has local boxes. Check Replace Existing Boxes For "
+                    "This Group to regenerate deliberately, or edit the existing boxes directly.",
+                    self.packing_group_id.amazon_packing_group_id,
+                ))
+            existing.unlink()
+
+        group = self.packing_group_id
+        box_vals = {
+            'packing_option_id': self.packing_option_id.id,
+            'amazon_box_id': 'BOX-%04d' % self._next_box_number(),
+            'amazon_packing_group_id': (group.amazon_packing_group_id or '').strip(),
+            'length': self.length,
+            'width': self.width,
+            'height': self.height,
+            'dimension_unit': self.dimension_unit,
+            'weight': self.weight,
+            'weight_unit': self.weight_unit,
+            'line_ids': [(0, 0, {
+                'amazon_product_id': item.amazon_product_id.id,
+                'msku': item.msku,
+                'quantity': item.quantity,
+            }) for item in group.item_ids],
+        }
+        self.env['amazon.fba.box'].create(box_vals)
+        return self.inbound_shipment_id.instance_id._notify(
+            _("Single Box"),
+            _(
+                "One box was created for packing group %(group)s with all %(count)s item(s) "
+                "at Amazon's expected quantity.",
+                group=group.amazon_packing_group_id,
+                count=len(group.item_ids),
+            ),
+        )
+
+
 class AmazonFbaPlacementOption(models.Model):
     _name = 'amazon.fba.placement.option'
     _description = 'Amazon FBA Placement Option'

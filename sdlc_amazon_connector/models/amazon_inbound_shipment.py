@@ -2080,6 +2080,32 @@ class AmazonInboundShipment(models.Model):
             },
         }
 
+    def action_open_one_box_wizard(self):
+        self.ensure_one()
+        self._check_inbound_manager_access()
+        selected = self.packing_option_ids.filtered('selected')
+        if (
+            self.state != 'packing_confirmed'
+            or self.packing_confirmation_status != 'success'
+            or len(selected) != 1
+            or selected.status != 'ACCEPTED'
+        ):
+            raise UserError(_("Confirm exactly one Amazon packing option before creating boxes."))
+        groups = selected.packing_group_ids
+        default_group = groups if len(groups) == 1 else self.env['amazon.fba.packing.group']
+        return {
+            'type': 'ir.actions.act_window',
+            'name': _("Single Box Per Packing Group"),
+            'res_model': 'amazon.fba.packing.group.one.box.wizard',
+            'view_mode': 'form',
+            'target': 'new',
+            'context': {
+                'default_inbound_shipment_id': self.id,
+                'default_packing_option_id': selected.id,
+                'default_packing_group_id': default_group.id if default_group else False,
+            },
+        }
+
     def action_generate_placement_options(self):
         self.ensure_one()
         self._check_inbound_manager_access()

@@ -15,6 +15,7 @@ class AmazonDashboard extends Component {
         this.state = useState({
             kpis: {},
             charts: {},
+            currency: { symbol: "", position: "before", decimal_places: 2 },
             recentSyncs: [],
             instances: [],
             selectedInstance: null,
@@ -62,6 +63,7 @@ class AmazonDashboard extends Component {
             const data = await rpc("/amazon/dashboard/data", params);
             this.state.kpis = data.kpis || {};
             this.state.charts = data.charts || {};
+            this.state.currency = data.currency || this.state.currency;
             this.state.recentSyncs = data.recent_syncs || [];
             this.state.loading = false;
         } catch (e) {
@@ -291,7 +293,11 @@ class AmazonDashboard extends Component {
     openSyncLogs() { this.action.doAction("sdlc_amazon_connector.amazon_sync_report_action"); }
 
     formatCurrency(val) {
-        return "\u20B9" + (val || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+        const currency = this.state.currency || {};
+        const symbol = currency.symbol || "";
+        const decimals = currency.decimal_places ?? 2;
+        const amount = (val || 0).toLocaleString(undefined, { maximumFractionDigits: decimals });
+        return currency.position === "after" ? `${amount} ${symbol}` : `${symbol}${amount}`;
     }
 }
 

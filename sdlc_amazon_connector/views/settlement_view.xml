@@ -194,6 +194,8 @@
                                     <field name="imported_at"/>
                                     <field name="last_synced_at"/>
                                     <field name="line_count"/>
+                                    <field name="raw_row_count"/>
+                                    <field name="control_row_count"/>
                                     <field name="parsing_error_count"/>
                                 </group>
                             </group>
