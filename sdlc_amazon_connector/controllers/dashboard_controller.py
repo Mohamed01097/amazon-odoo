@@ -42,7 +42,20 @@ class AmazonDashboardController(http.Controller):
             instance = env['amazon.instance'].browse(int(instance_id)).exists()
             currency = (instance.company_id.currency_id if instance else False) or env.company.currency_id
         else:
-            currency = env.company.currency_id
+            # "All Instances" view: derive the currency from the Amazon
+            # instances actually feeding this data, not the viewer's active
+            # company — the two can differ (multi-company users, demo
+            # companies), which previously leaked an unrelated currency
+            # (e.g. ₹) onto Amazon figures that are never in that currency.
+            active_instances = env['amazon.instance'].search([('active', '=', True)])
+            instance_currency_ids = {
+                inst.company_id.currency_id.id
+                for inst in active_instances if inst.company_id.currency_id
+            }
+            currency = (
+                env['res.currency'].browse(next(iter(instance_currency_ids)))
+                if len(instance_currency_ids) == 1 else env.company.currency_id
+            )
         currency_payload = {
             'symbol': currency.symbol or currency.name,
             'position': currency.position,

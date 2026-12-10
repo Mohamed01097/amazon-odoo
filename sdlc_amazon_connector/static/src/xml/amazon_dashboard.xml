@@ -43,8 +43,8 @@
                     <div class="col-lg-3 col-md-6">
                         <div class="card border-0 h-100" style="background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;cursor:pointer;border-radius:12px;" t-on-click="openOrders">
                             <div class="card-body">
-                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Orders (Period)</div><h2 class="mb-0 mt-1" t-out="state.kpis.orders_period || 0"/></div><i class="fa fa-shopping-cart" style="font-size:36px;opacity:0.3;"/></div>
-                                <div class="mt-2" style="font-size:12px;opacity:0.8;">Today: <b t-out="state.kpis.orders_today || 0"/> | Total: <b t-out="state.kpis.total_orders || 0"/></div>
+                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Orders (Period)</div><h2 class="mb-0 mt-1" t-out="formatNumber(state.kpis.orders_period)"/></div><i class="fa fa-shopping-cart" style="font-size:36px;opacity:0.3;"/></div>
+                                <div class="mt-2" style="font-size:12px;opacity:0.8;">Today: <b t-out="formatNumber(state.kpis.orders_today)"/> | Total: <b t-out="formatNumber(state.kpis.total_orders)"/></div>
                             </div>
                         </div>
                     </div>
@@ -62,16 +62,16 @@
                     <div class="col-lg-3 col-md-6">
                         <div class="card border-0 h-100" style="background:linear-gradient(135deg,#fc5c7d,#6a82fb);color:#fff;cursor:pointer;border-radius:12px;" t-on-click="openProducts">
                             <div class="card-body">
-                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Active Products</div><h2 class="mb-0 mt-1" t-out="state.kpis.total_products || 0"/></div><i class="fa fa-cube" style="font-size:36px;opacity:0.3;"/></div>
-                                <div class="mt-2" style="font-size:12px;opacity:0.8;">Health: <b t-out="state.kpis.avg_health || 0"/>/100</div>
+                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Active Products</div><h2 class="mb-0 mt-1" t-out="formatNumber(state.kpis.total_products)"/></div><i class="fa fa-cube" style="font-size:36px;opacity:0.3;"/></div>
+                                <div class="mt-2" style="font-size:12px;opacity:0.8;">Health: <b t-out="formatNumber(state.kpis.avg_health)"/>/100</div>
                             </div>
                         </div>
                     </div>
                     <div class="col-lg-3 col-md-6">
                         <div class="card border-0 h-100" style="background:linear-gradient(135deg,#f093fb,#f5576c);color:#fff;cursor:pointer;border-radius:12px;" t-on-click="openCustomers">
                             <div class="card-body">
-                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Customers</div><h2 class="mb-0 mt-1" t-out="state.kpis.total_customers || 0"/></div><i class="fa fa-users" style="font-size:36px;opacity:0.3;"/></div>
-                                <div class="mt-2" style="font-size:12px;opacity:0.8;">FBM: <b t-out="state.kpis.fbm_count || 0"/> | FBA: <b t-out="state.kpis.fba_count || 0"/></div>
+                                <div class="d-flex justify-content-between"><div><div style="opacity:0.8;font-size:13px;">Customers</div><h2 class="mb-0 mt-1" t-out="formatNumber(state.kpis.total_customers)"/></div><i class="fa fa-users" style="font-size:36px;opacity:0.3;"/></div>
+                                <div class="mt-2" style="font-size:12px;opacity:0.8;">FBM: <b t-out="formatNumber(state.kpis.fbm_count)"/> | FBA: <b t-out="formatNumber(state.kpis.fba_count)"/></div>
                             </div>
                         </div>
                     </div>
@@ -79,12 +79,12 @@
 
                 <!-- STATUS PILLS -->
                 <div class="row g-2 mb-3">
-                    <div class="col" style="cursor:pointer;" t-on-click="openPending"><div class="text-center p-2 rounded-3" style="background:#fff3cd;"><div style="font-size:22px;font-weight:700;color:#856404;" t-out="state.kpis.pending_orders || 0"/><div style="font-size:11px;color:#856404;">Pending</div></div></div>
-                    <div class="col" style="cursor:pointer;" t-on-click="openDelivery"><div class="text-center p-2 rounded-3" style="background:#d4edda;"><div style="font-size:22px;font-weight:700;color:#155724;" t-out="state.kpis.shipped_orders || 0"/><div style="font-size:11px;color:#155724;">Shipped</div></div></div>
-                    <div class="col" style="cursor:pointer;" t-on-click="openCancelled"><div class="text-center p-2 rounded-3" style="background:#f8d7da;"><div style="font-size:22px;font-weight:700;color:#721c24;" t-out="state.kpis.cancelled_orders || 0"/><div style="font-size:11px;color:#721c24;">Cancelled</div></div></div>
-                    <div class="col" style="cursor:pointer;" t-on-click="openLowStock"><div class="text-center p-2 rounded-3" style="background:#fff3cd;"><div style="font-size:22px;font-weight:700;color:#856404;" t-out="state.kpis.low_stock || 0"/><div style="font-size:11px;color:#856404;">Low Stock</div></div></div>
-                    <div class="col" style="cursor:pointer;" t-on-click="openOutOfStock"><div class="text-center p-2 rounded-3" style="background:#f8d7da;"><div style="font-size:22px;font-weight:700;color:#721c24;" t-out="state.kpis.out_of_stock || 0"/><div style="font-size:11px;color:#721c24;">Out of Stock</div></div></div>
-                    <div class="col" style="cursor:pointer;" t-on-click="openAlerts"><div class="text-center p-2 rounded-3" style="background:linear-gradient(135deg,#ff416c,#ff4b2b);color:#fff;"><div style="font-size:22px;font-weight:700;"><t t-out="state.kpis.critical_alerts || 0"/>/<t t-out="state.kpis.active_alerts || 0"/></div><div style="font-size:11px;">Alerts</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openPending"><div class="text-center p-2 rounded-3" style="background:#fff3cd;"><div style="font-size:22px;font-weight:700;color:#856404;" t-out="formatNumber(state.kpis.pending_orders)"/><div style="font-size:11px;color:#856404;">Pending</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openDelivery"><div class="text-center p-2 rounded-3" style="background:#d4edda;"><div style="font-size:22px;font-weight:700;color:#155724;" t-out="formatNumber(state.kpis.shipped_orders)"/><div style="font-size:11px;color:#155724;">Shipped</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openCancelled"><div class="text-center p-2 rounded-3" style="background:#f8d7da;"><div style="font-size:22px;font-weight:700;color:#721c24;" t-out="formatNumber(state.kpis.cancelled_orders)"/><div style="font-size:11px;color:#721c24;">Cancelled</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openLowStock"><div class="text-center p-2 rounded-3" style="background:#fff3cd;"><div style="font-size:22px;font-weight:700;color:#856404;" t-out="formatNumber(state.kpis.low_stock)"/><div style="font-size:11px;color:#856404;">Low Stock</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openOutOfStock"><div class="text-center p-2 rounded-3" style="background:#f8d7da;"><div style="font-size:22px;font-weight:700;color:#721c24;" t-out="formatNumber(state.kpis.out_of_stock)"/><div style="font-size:11px;color:#721c24;">Out of Stock</div></div></div>
+                    <div class="col" style="cursor:pointer;" t-on-click="openAlerts"><div class="text-center p-2 rounded-3" style="background:linear-gradient(135deg,#ff416c,#ff4b2b);color:#fff;"><div style="font-size:22px;font-weight:700;"><t t-out="formatNumber(state.kpis.critical_alerts)"/>/<t t-out="formatNumber(state.kpis.active_alerts)"/></div><div style="font-size:11px;">Alerts</div></div></div>
                 </div>
 
                 <!-- CHARTS -->

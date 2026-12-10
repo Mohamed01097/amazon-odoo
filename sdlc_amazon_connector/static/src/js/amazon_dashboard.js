@@ -34,7 +34,10 @@ class AmazonDashboard extends Component {
         this._chartInstances = {};
 
         onWillStart(async () => {
-            await loadJS("https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js");
+            // Vendored locally (static/lib/chart.umd.min.js, chart.js 4.4.0)
+            // instead of loaded from a CDN at runtime: a client-side
+            // firewall/network block on the CDN left the charts blank.
+            await loadJS("/sdlc_amazon_connector/static/lib/chart.umd.min.js");
             await this.loadInstances();
             await this.loadData();
         });
@@ -298,6 +301,10 @@ class AmazonDashboard extends Component {
         const decimals = currency.decimal_places ?? 2;
         const amount = (val || 0).toLocaleString(undefined, { maximumFractionDigits: decimals });
         return currency.position === "after" ? `${amount} ${symbol}` : `${symbol}${amount}`;
+    }
+
+    formatNumber(val) {
+        return (val || 0).toLocaleString();
     }
 }
 
