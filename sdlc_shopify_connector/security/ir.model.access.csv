@@ -1,0 +1,10 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_shopify_instance_user,shopify.instance user,model_shopify_instance,sdlc_shopify_connector.group_shopify_user,1,0,0,0
+access_shopify_instance_manager,shopify.instance manager,model_shopify_instance,sdlc_shopify_connector.group_shopify_manager,1,1,1,0
+access_shopify_instance_technical,shopify.instance technical,model_shopify_instance,sdlc_shopify_connector.group_shopify_technical_admin,1,1,1,1
+access_shopify_order_import_job_user,shopify.order.import.job user,model_shopify_order_import_job,sdlc_shopify_connector.group_shopify_user,1,0,0,0
+access_shopify_order_import_job_manager,shopify.order.import.job manager,model_shopify_order_import_job,sdlc_shopify_connector.group_shopify_manager,1,1,1,0
+access_shopify_order_import_job_technical,shopify.order.import.job technical,model_shopify_order_import_job,sdlc_shopify_connector.group_shopify_technical_admin,1,1,1,1
+access_shopify_sync_log_user,shopify.sync.log user,model_shopify_sync_log,sdlc_shopify_connector.group_shopify_user,1,0,0,0
+access_shopify_sync_log_manager,shopify.sync.log manager,model_shopify_sync_log,sdlc_shopify_connector.group_shopify_manager,1,1,1,0
+access_shopify_sync_log_technical,shopify.sync.log technical,model_shopify_sync_log,sdlc_shopify_connector.group_shopify_technical_admin,1,1,1,1

@@ -1,0 +1,13 @@
+<odoo>
+    <menuitem id="menu_shopify_root" name="Shopify" sequence="61"/>
+
+    <menuitem id="menu_shopify_operations" name="Operations" parent="menu_shopify_root" sequence="10"/>
+    <menuitem id="menu_shopify_order_import_job" name="Order Import Jobs" parent="menu_shopify_operations"
+              action="action_shopify_order_import_job" sequence="10"/>
+    <menuitem id="menu_shopify_sync_log" name="Sync Logs" parent="menu_shopify_operations"
+              action="action_shopify_sync_log" sequence="20"/>
+
+    <menuitem id="menu_shopify_configuration" name="Configuration" parent="menu_shopify_root" sequence="90"/>
+    <menuitem id="menu_shopify_instance" name="Connections" parent="menu_shopify_configuration"
+              action="action_shopify_instance" sequence="10"/>
+</odoo>

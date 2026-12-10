@@ -1,0 +1,47 @@
+<odoo>
+    <record id="view_order_form_shopify" model="ir.ui.view">
+        <field name="name">sale.order.form.shopify</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.view_order_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='origin']" position="after">
+                <field name="shopify_instance_id" invisible="not shopify_instance_id"/>
+                <field name="shopify_order_number" invisible="not shopify_order_number"/>
+                <field name="shopify_payment_status" invisible="not shopify_payment_status"/>
+                <field name="shopify_payment_gateway" invisible="not shopify_payment_gateway"/>
+                <field name="shopify_fulfillment_status"
+                       invisible="not shopify_fulfillment_status"/>
+                <field name="shopify_last_event_at" invisible="not shopify_last_event_at"/>
+                <field name="shopify_order_id" invisible="1"/>
+                <field name="shopify_order_gid" invisible="1"/>
+                <field name="shopify_review_needed" invisible="1"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="view_order_list_shopify" model="ir.ui.view">
+        <field name="name">sale.order.list.shopify</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.view_order_tree"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='state']" position="before">
+                <field name="shopify_payment_status" optional="hide"/>
+                <field name="shopify_review_needed" optional="hide"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="view_sales_order_filter_shopify" model="ir.ui.view">
+        <field name="name">sale.order.search.shopify</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.sale_order_view_search_inherit_sale"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <filter name="shopify_orders" string="From Shopify"
+                        domain="[('shopify_order_id', '!=', False)]"/>
+                <filter name="shopify_review_needed" string="Needs Shopify Review"
+                        domain="[('shopify_review_needed', '=', True)]"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>
