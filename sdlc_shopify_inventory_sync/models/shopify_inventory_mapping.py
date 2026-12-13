@@ -100,6 +100,46 @@ class ShopifyInventoryMapping(models.Model):
         allowed = {s.strip() for s in raw.split(',') if s.strip()}
         return (self.product_id.default_code or '') in allowed
 
+    # QA-005: a SEPARATE, fail-CLOSED test-isolation gate for a controlled
+    # live test, deliberately distinct from the QA-003 allowlist above
+    # (which fails OPEN when unset -- correct for normal production, wrong
+    # for a live test where "nothing configured" must mean "nothing may
+    # publish," not "everything may"). Off by default (no param set), so
+    # normal/future production operation is completely unaffected -- this
+    # only restricts anything once a test operator explicitly turns it on.
+    _TEST_ISOLATION_MODE_PARAM = 'sdlc_shopify_inventory_sync.test_isolation_mode'
+    _TEST_ISOLATION_ALLOWLIST_PARAM = 'sdlc_shopify_inventory_sync.test_isolation_allowlist'
+
+    def _test_isolation_permits_live_processing(self, instance):
+        """Checked at every live-mutation boundary (_process_one, manual
+        retry, pending-mutation recovery, reconciliation) -- never relies
+        on SKU alone: the exact Shopify inventory item GID and destination
+        location GID must also match, so a mapping that happens to share a
+        SKU string with the allowed one but resolves to a different
+        Shopify variant/location is still blocked.
+        """
+        self.ensure_one()
+        IParam = self.env['ir.config_parameter'].sudo()
+        if not IParam.get_param(self._TEST_ISOLATION_MODE_PARAM):
+            return True  # test isolation mode not in use -- no restriction
+        raw = IParam.get_param(self._TEST_ISOLATION_ALLOWLIST_PARAM)
+        if not raw:
+            return False  # fail CLOSED: mode on, nothing configured
+        try:
+            allowed = json.loads(raw)
+        except (TypeError, ValueError):
+            return False  # fail CLOSED: malformed configuration
+        location_gid = (
+            instance.inventory_location_id.shopify_location_gid
+            if instance.inventory_location_id else False
+        )
+        return bool(
+            allowed.get('sku') and allowed.get('item_gid') and allowed.get('location_gid')
+            and allowed.get('sku') == (self.product_id.default_code or '')
+            and allowed.get('item_gid') == self.shopify_inventory_item_gid
+            and allowed.get('location_gid') == location_gid
+        )
+
     instance_id = fields.Many2one('shopify.instance', string='Connection', required=True, index=True, ondelete='cascade')
     company_id = fields.Many2one(related='instance_id.company_id', store=True, index=True)
     product_id = fields.Many2one('product.product', string='Product', required=True, index=True, ondelete='cascade', check_company=True)
@@ -161,6 +201,32 @@ class ShopifyInventoryMapping(models.Model):
              "merely because a retry timeout elapsed.",
     )
     admin_review_reason = fields.Text(readonly=True)
+
+    # -- Increase approval (QA-005) ---------------------------------------
+    # The exact discrepancy an admin was shown when requires_admin_review
+    # was set -- snapshotted here so action_approve_increase() can persist
+    # an approval scoped to PRECISELY what was reviewed, never a vague
+    # "whatever this mapping wants now" at approval time.
+    pending_review_observed_quantity = fields.Integer(readonly=True)
+    pending_review_proposed_quantity = fields.Integer(readonly=True)
+    pending_review_generation = fields.Integer(readonly=True)
+    pending_review_item_gid = fields.Char(readonly=True)
+    pending_review_location_gid = fields.Char(readonly=True)
+
+    # A persisted authorization to publish ONE specific, exact discrepancy.
+    # Checked (never trusted blindly) against the CURRENT live-observed
+    # quantity, current generation, and current item/location GIDs every
+    # time -- any drift on any one of these invalidates it automatically,
+    # it is never a standing "trust this mapping" flag. Consumed (cleared)
+    # the moment it is used to start a mutation, so it can never silently
+    # authorize a second, different discrepancy later.
+    approved_increase_observed_quantity = fields.Integer(readonly=True)
+    approved_increase_proposed_quantity = fields.Integer(readonly=True)
+    approved_increase_generation = fields.Integer(readonly=True)
+    approved_increase_item_gid = fields.Char(readonly=True)
+    approved_increase_location_gid = fields.Char(readonly=True)
+    approved_increase_by = fields.Many2one('res.users', readonly=True)
+    approved_increase_at = fields.Datetime(readonly=True)
 
     # -- Compare-and-swap / idempotency -----------------------------------
     current_idempotency_key = fields.Char(readonly=True)
@@ -625,6 +691,20 @@ class ShopifyInventoryMapping(models.Model):
             })
             return
 
+        if not self._test_isolation_permits_live_processing(instance):
+            self._guarded_write({
+                'queue_state': 'deferred',
+                'next_run_at': fields.Datetime.now() + timedelta(hours=1),
+                'last_safety_status': 'blocked_by_test_isolation',
+                'last_queue_error': _(
+                    "Test isolation mode is active and this mapping's SKU/item/"
+                    "location does not exactly match the configured test "
+                    "allowlist ('%(key)s'). No live Shopify call was made.",
+                    key=self._TEST_ISOLATION_ALLOWLIST_PARAM,
+                ),
+            })
+            return
+
         # An uncertain prior mutation is resolved first, with its ORIGINAL
         # key and payload -- never abandoned for a fresh recompute, and a
         # stock change that happened in the meantime must wait its turn.
@@ -663,13 +743,55 @@ class ShopifyInventoryMapping(models.Model):
             return
         self._guarded_write({'last_observed_quantity': observed, 'last_observed_at': fields.Datetime.now()})
 
+        if quantity == observed and self.last_pushed_at:
+            # QA-005, case B tail: a baseline already exists and nothing
+            # needs to change -- no mutation needed. Deliberately gated on
+            # last_pushed_at: the VERY FIRST publish must still go through
+            # for real even if it happens to already equal Shopify's
+            # current value, to actually record a confirmed baseline
+            # (SHOPIFY-INV-003's "never send changeFromQuantity: null"
+            # guarantee requires that first real round-trip).
+            self._guarded_write({
+                'last_pushed_quantity': quantity, 'last_pushed_at': fields.Datetime.now(),
+                'queue_state': 'done', 'last_safety_status': 'already_matches', 'last_queue_error': False,
+            })
+            return
+
         if quantity <= observed:
             self._publish(quantity, observed)
             return
 
+        # quantity > observed: an increase.
+        if self.last_pushed_at and observed == self.last_pushed_quantity:
+            # QA-005, case B: Shopify's own quantity is EXACTLY what we
+            # last confirmed we published -- nothing has happened on
+            # Shopify's side that we don't already know about, so a
+            # legitimate Odoo-side increase (PO receipt, return, etc.)
+            # needs no per-occurrence admin review. This is the only
+            # condition that makes an increase self-evidently safe; it is
+            # never inferred from a clean recovery sweep alone (that is
+            # cases A/C below, which still require an explicit approval).
+            self._publish(quantity, observed)
+            return
+
+        location_gid = (
+            instance.inventory_location_id.shopify_location_gid
+            if instance.inventory_location_id else False
+        )
+        if self._has_valid_increase_approval(quantity, observed, self.generation, location_gid):
+            # QA-005, cases A/C: an administrator already approved THIS
+            # exact discrepancy (same observed qty, same proposed qty,
+            # same stock generation, same item/location GIDs). Consumed
+            # atomically with the mutation attempt so it can never be
+            # reused for a different, later discrepancy.
+            self._publish(quantity, observed, consume_approval=True)
+            return
+
         safe, reason, requires_review = self._verify_safe_to_increase(instance)
         if not safe:
-            self._defer(reason, requires_admin_review=requires_review)
+            self._defer(reason, requires_admin_review=requires_review, review_snapshot=(
+                observed, quantity, self.generation, self.shopify_inventory_item_gid, location_gid,
+            ) if requires_review else None)
             return
         self._publish(quantity, observed)
 
@@ -774,7 +896,7 @@ class ShopifyInventoryMapping(models.Model):
             "published.",
         ), True
 
-    def _prepare_idempotent_attempt(self, quantity, change_from_quantity, reason):
+    def _prepare_idempotent_attempt(self, quantity, change_from_quantity, reason, consume_approval=False):
         """Always a NEW key: only ever called to start a genuinely new
         logical mutation (idempotency_pending is guaranteed False on
         entry -- an unresolved prior one is handled by
@@ -783,6 +905,11 @@ class ShopifyInventoryMapping(models.Model):
         Persisted and committed BEFORE the call, not after, so a crash
         between Shopify accepting the request and Odoo recording success
         is safe: the resolve-path retry reuses this exact key and payload.
+
+        ``consume_approval`` clears a QA-005 increase approval in this
+        SAME write -- atomic with committing to the mutation attempt, so
+        an approval can never be left dangling to be mistakenly reused
+        for a later, different discrepancy.
         """
         self.ensure_one()
         canonical = json.dumps({
@@ -795,20 +922,35 @@ class ShopifyInventoryMapping(models.Model):
         }, sort_keys=True)
         payload_hash = hashlib.sha256(canonical.encode()).hexdigest()
         new_key = str(uuid.uuid4())
-        self._guarded_write({
+        vals = {
             'current_idempotency_key': new_key,
             'current_idempotency_payload_hash': payload_hash,
             'idempotency_pending': True,
             'pending_quantity': quantity,
             'pending_change_from_quantity': change_from_quantity,
             'pending_generation': self.generation,
-        })
+        }
+        if consume_approval:
+            # _guarded_write is raw SQL -- None (-> NULL) is required here,
+            # not False, which psycopg2 adapts to the SQL boolean literal
+            # and fails against these Integer/Char/Many2one columns.
+            vals.update(
+                approved_increase_observed_quantity=None,
+                approved_increase_proposed_quantity=None,
+                approved_increase_generation=None,
+                approved_increase_item_gid=None,
+                approved_increase_location_gid=None,
+                approved_increase_by=None,
+                approved_increase_at=None,
+            )
+        self._guarded_write(vals)
         self._safe_commit()
         return new_key
 
-    def _publish(self, quantity, change_from_quantity):
+    def _publish(self, quantity, change_from_quantity, consume_approval=False):
         self.ensure_one()
-        idempotency_key = self._prepare_idempotent_attempt(quantity, change_from_quantity, 'correction')
+        idempotency_key = self._prepare_idempotent_attempt(
+            quantity, change_from_quantity, 'correction', consume_approval=consume_approval)
         self._send_and_resolve(idempotency_key, quantity, change_from_quantity, 'correction')
 
     def _resolve_pending_mutation(self):
@@ -935,7 +1077,7 @@ class ShopifyInventoryMapping(models.Model):
             'last_queue_error': _("Shopify reported the comparison quantity was stale; re-reconciling."),
         })
 
-    def _defer(self, reason, requires_admin_review=False):
+    def _defer(self, reason, requires_admin_review=False, review_snapshot=None):
         self.ensure_one()
         vals = {
             'queue_state': 'deferred',
@@ -945,6 +1087,15 @@ class ShopifyInventoryMapping(models.Model):
         }
         if requires_admin_review:
             vals.update(requires_admin_review=True, admin_review_reason=reason)
+            if review_snapshot:
+                observed, proposed, generation, item_gid, location_gid = review_snapshot
+                vals.update(
+                    pending_review_observed_quantity=observed,
+                    pending_review_proposed_quantity=proposed,
+                    pending_review_generation=generation,
+                    pending_review_item_gid=item_gid,
+                    pending_review_location_gid=location_gid,
+                )
         elif self.requires_admin_review:
             # A fresh re-evaluation found a normal, self-resolving reason
             # (e.g. an unresolved import job the sweep DID find) -- that
@@ -956,6 +1107,56 @@ class ShopifyInventoryMapping(models.Model):
             vals.update(requires_admin_review=False, admin_review_reason=False)
         self._guarded_write(vals)
         _logger.info("Shopify inventory sync deferred for mapping %s: %s", self.id, reason)
+
+    def _has_valid_increase_approval(self, quantity, observed, generation, location_gid):
+        """QA-005: True only when a previously persisted approval matches
+        EVERY current condition exactly -- the observed quantity just read
+        live, the proposed quantity just computed, the current stock
+        generation, and the current item/location GIDs. Any one of these
+        having drifted since the approval was granted means this is, by
+        definition, a DIFFERENT discrepancy than what was approved, and
+        must go through review again -- never trusted as "close enough."
+        """
+        self.ensure_one()
+        if not self.approved_increase_at:
+            return False
+        return (
+            self.approved_increase_observed_quantity == observed
+            and self.approved_increase_proposed_quantity == quantity
+            and self.approved_increase_generation == generation
+            and self.approved_increase_item_gid == self.shopify_inventory_item_gid
+            and self.approved_increase_location_gid == location_gid
+        )
+
+    def action_approve_increase(self):
+        """The ONLY path that persists a usable authorization for an
+        increase -- restricted by this model's write ACL to the Shopify
+        manager/technical-admin groups. Unlike
+        ``action_mark_reconciled_by_admin`` (which merely clears the flag
+        and asks for a fresh, unprejudiced re-evaluation), this commits to
+        the EXACT discrepancy currently under review: the next processing
+        attempt will actually publish it, provided nothing has changed by
+        then (see ``_has_valid_increase_approval``). Approving does not
+        itself call Shopify -- the mutation still happens, if at all,
+        through the normal queue.
+        """
+        for mapping in self:
+            if not mapping.requires_admin_review:
+                continue
+            mapping.write({
+                'approved_increase_observed_quantity': mapping.pending_review_observed_quantity,
+                'approved_increase_proposed_quantity': mapping.pending_review_proposed_quantity,
+                'approved_increase_generation': mapping.pending_review_generation,
+                'approved_increase_item_gid': mapping.pending_review_item_gid,
+                'approved_increase_location_gid': mapping.pending_review_location_gid,
+                'approved_increase_by': self.env.user.id,
+                'approved_increase_at': fields.Datetime.now(),
+                'requires_admin_review': False,
+                'admin_review_reason': False,
+                'queue_state': 'pending',
+                'next_run_at': fields.Datetime.now(),
+                'last_safety_status': 'increase_approved',
+            })
 
     def action_mark_reconciled_by_admin(self):
         """The ONLY path past ``requires_admin_review`` -- restricted by
@@ -1048,6 +1249,8 @@ class ShopifyInventoryMapping(models.Model):
             for mapping in mappings:
                 if not mapping._allowlist_permits_live_processing():
                     continue  # QA-003: same kill switch _process_one uses -- no live read here either
+                if not mapping._test_isolation_permits_live_processing(instance):
+                    continue  # QA-005: same fail-closed test gate _process_one uses
                 _on_hand, _reserved, raw_free = mapping._compute_free_to_use()
                 try:
                     current = mapping._integer_quantity_or_raise(raw_free)

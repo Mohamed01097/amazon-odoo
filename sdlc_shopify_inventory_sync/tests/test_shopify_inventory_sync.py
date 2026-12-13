@@ -6,6 +6,7 @@ inside ``shopify_instance.py``'s own import of it) -- no real network call
 is ever reachable from these tests, regardless of the enabled/dry-run
 flags on any fixture.
 """
+import json
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -1181,3 +1182,271 @@ class TestStructuralIsolation(TransactionCase):
         source = inspect.getsource(ShopifyInventoryMapping).lower()
         self.assertNotIn('_update_available_quantity', source)
         self.assertNotIn('_update_reserved_quantity', source)
+
+
+@tagged('post_install', '-at_install')
+class TestIncreaseApprovalQA005(_InventorySyncBase):
+    """QA-005: fixes the endless admin-review loop -- an increase can now
+    actually be approved and published (case A/C), and a legitimate
+    increase after an established baseline needs no review at all
+    (case B). Reuses the same mocking seam as the rest of this file.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.shopify_instance.write({
+            'inventory_sync_dry_run': False,
+            'last_recovery_checkpoint_at': fields.Datetime.now(),
+        })
+        self._seed_stock(5)
+        self.mapping = self._active_mapping()
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        self.assertFalse(self.mapping.last_pushed_at)  # genuinely first-ever
+
+    def test_1_initial_synchronization_requires_approval(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.requires_admin_review)
+        self.assertEqual(self.mapping.queue_state, 'deferred')
+        self.assertFalse(self.mapping.last_pushed_at, "nothing published without approval")
+        self.assertEqual(self.mapping.pending_review_observed_quantity, 0)
+        self.assertEqual(self.mapping.pending_review_proposed_quantity, 5)
+
+    def test_2_approved_initial_synchronization_succeeds(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.requires_admin_review)
+
+        self.mapping.action_approve_increase()
+        self.mapping.invalidate_recordset()
+        self.assertFalse(self.mapping.requires_admin_review)
+        self.assertTrue(self.mapping.approved_increase_at)
+        self.assertFalse(self.mapping.last_pushed_at, "approving must not itself publish anything")
+
+        captured = {}
+
+        def _capture(variables):
+            captured.update(variables)
+            return _set_quantities_success(5)
+
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'InventorySetQuantitiesForSync': _capture,
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(captured['input']['quantities'][0]['quantity'], 5)
+        self.assertEqual(captured['input']['quantities'][0]['changeFromQuantity'], 0)
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertEqual(self.mapping.last_pushed_quantity, 5)
+        self.assertFalse(self.mapping.approved_increase_at, "a used approval must be consumed, never left reusable")
+
+    def test_3_same_approved_discrepancy_does_not_loop_back_to_review(self):
+        """Once approved, the publish attempt itself must never re-enter
+        _verify_safe_to_increase -- proven by a router that has no
+        ListOrdersForRecovery response at all: if the code took that path
+        again, the unmocked query would raise AssertionError.
+        """
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.action_approve_increase()
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'InventorySetQuantitiesForSync': _set_quantities_success(5),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertFalse(self.mapping.requires_admin_review)
+
+    def test_4_approval_invalidated_when_observed_quantity_changes(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.action_approve_increase()
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        # Shopify's own quantity is now different from what was approved.
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(2),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })) as graphql_mock, patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        for call in graphql_mock.call_args_list:
+            query = call.args[3] if len(call.args) > 3 else call.kwargs.get('query', '')
+            self.assertNotIn('InventorySetQuantitiesForSync', query)
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.requires_admin_review, "a changed observed quantity is a different discrepancy")
+
+    def test_5_approval_invalidated_when_generation_changes(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.action_approve_increase()
+        self._seed_stock(6)  # a new stock change bumps generation
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })) as graphql_mock, patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        for call in graphql_mock.call_args_list:
+            query = call.args[3] if len(call.args) > 3 else call.kwargs.get('query', '')
+            self.assertNotIn('InventorySetQuantitiesForSync', query)
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.requires_admin_review, "a stock change since approval means the proposed quantity is now stale too")
+
+    def test_6_approval_cannot_be_reused_for_another_product_or_location(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        self.mapping.action_approve_increase()
+        other_product = self.env['product.product'].create({
+            'name': 'Other Product', 'default_code': 'OTHER-SKU', 'is_storable': True,
+        })
+        other_mapping = self.env['shopify.inventory.mapping']._get_or_create(self.shopify_instance, other_product)
+        other_mapping.write({
+            'shopify_sku': 'OTHER-SKU', 'shopify_inventory_item_gid': 'gid://shopify/InventoryItem/999',
+            'shopify_item_tracked': True, 'mapping_state': 'active',
+            'resolved_location_id': self.shopify_instance.inventory_location_id.id,
+        })
+        location_gid = self.shopify_instance.inventory_location_id.shopify_location_gid
+        self.assertFalse(other_mapping._has_valid_increase_approval(5, 0, other_mapping.generation, location_gid))
+
+    def test_7_normal_increase_after_baseline_is_automatic(self):
+        """Case B: once a baseline is established and Shopify's observed
+        quantity still matches it exactly, a legitimate Odoo-side increase
+        (receipt, return, freed reservation -- mechanically identical to
+        this model) publishes with no review at all.
+        """
+        self.mapping.write({
+            'last_pushed_quantity': 5, 'last_pushed_at': fields.Datetime.now(),
+            'last_observed_quantity': 5, 'last_observed_at': fields.Datetime.now(),
+        })
+        quant = self.env['stock.quant'].search([
+            ('product_id', '=', self.product.id), ('location_id', '=', self.source_location.id),
+        ], limit=1)
+        quant.write({'quantity': 8})  # Odoo free-to-use: 5 -> 8 (a receipt/return/unreservation)
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(5),
+            'InventorySetQuantitiesForSync': _set_quantities_success(8),
+        })) as graphql_mock, patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        for call in graphql_mock.call_args_list:
+            query = call.args[3] if len(call.args) > 3 else call.kwargs.get('query', '')
+            self.assertNotIn('ListOrdersForRecovery', query, "case B needs no recovery sweep at all")
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertEqual(self.mapping.last_pushed_quantity, 8)
+        self.assertFalse(self.mapping.requires_admin_review)
+
+    def test_unchanged_quantity_after_baseline_skips_mutation(self):
+        self.mapping.write({
+            'last_pushed_quantity': 5, 'last_pushed_at': fields.Datetime.now(),
+        })
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(5),
+        })) as graphql_mock, patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        for call in graphql_mock.call_args_list:
+            query = call.args[3] if len(call.args) > 3 else call.kwargs.get('query', '')
+            self.assertNotIn('InventorySetQuantitiesForSync', query)
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertEqual(self.mapping.last_safety_status, 'already_matches')
+
+
+@tagged('post_install', '-at_install')
+class TestIsolationModeQA005(_InventorySyncBase):
+    """QA-005 section 4: a SEPARATE, fail-closed test-isolation gate,
+    distinct from the QA-003 allowlist (which fails open when unset).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.shopify_instance.write({'inventory_sync_dry_run': False})
+        self.mapping = self._active_mapping()
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+
+    def _enable_isolation_mode(self, allowlist=None):
+        IParam = self.env['ir.config_parameter'].sudo()
+        IParam.set_param(self.mapping._TEST_ISOLATION_MODE_PARAM, '1')
+        if allowlist is not None:
+            IParam.set_param(self.mapping._TEST_ISOLATION_ALLOWLIST_PARAM, json.dumps(allowlist))
+
+    def test_isolation_fails_closed_when_mode_on_and_allowlist_missing(self):
+        self._enable_isolation_mode(allowlist=None)
+        with patch(GRAPHQL_PATCH_TARGET) as graphql_mock:
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        graphql_mock.assert_not_called()
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.last_safety_status, 'blocked_by_test_isolation')
+
+    def test_isolation_fails_closed_on_malformed_allowlist(self):
+        self._enable_isolation_mode()
+        self.env['ir.config_parameter'].sudo().set_param(
+            self.mapping._TEST_ISOLATION_ALLOWLIST_PARAM, 'not-valid-json{')
+        with patch(GRAPHQL_PATCH_TARGET) as graphql_mock:
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        graphql_mock.assert_not_called()
+
+    def test_isolation_blocks_wrong_item_gid_even_with_matching_sku(self):
+        """Never relies on SKU matching alone: the allowlist names the
+        right SKU but the wrong item GID, and must still block."""
+        self._enable_isolation_mode(allowlist={
+            'sku': 'INV-SKU-1', 'item_gid': 'gid://shopify/InventoryItem/WRONG',
+            'location_gid': self.shopify_instance.inventory_location_id.shopify_location_gid,
+        })
+        with patch(GRAPHQL_PATCH_TARGET) as graphql_mock:
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        graphql_mock.assert_not_called()
+
+    def test_isolation_blocks_wrong_location_gid_even_with_matching_sku(self):
+        self._enable_isolation_mode(allowlist={
+            'sku': 'INV-SKU-1', 'item_gid': 'gid://shopify/InventoryItem/1',
+            'location_gid': 'gid://shopify/Location/WRONG',
+        })
+        with patch(GRAPHQL_PATCH_TARGET) as graphql_mock:
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        graphql_mock.assert_not_called()
+
+    def test_isolation_permits_exact_triple_match(self):
+        self._enable_isolation_mode(allowlist={
+            'sku': 'INV-SKU-1', 'item_gid': 'gid://shopify/InventoryItem/1',
+            'location_gid': self.shopify_instance.inventory_location_id.shopify_location_gid,
+        })
+        self._seed_stock(3)
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })) as graphql_mock, patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        graphql_mock.assert_called()
+        self.mapping.invalidate_recordset()
+        self.assertNotEqual(self.mapping.last_safety_status, 'blocked_by_test_isolation')
+
+    def test_isolation_respected_by_reconcile(self):
+        self._enable_isolation_mode(allowlist={
+            'sku': 'SOME-OTHER-SKU', 'item_gid': 'x', 'location_gid': 'y',
+        })
+        self.mapping.write({'last_pushed_quantity': 999, 'queue_state': 'done'})
+        with patch(GRAPHQL_PATCH_TARGET) as graphql_mock, \
+             patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_reconcile()
+        graphql_mock.assert_not_called()
+
+    def test_isolation_off_by_default_does_not_restrict_production(self):
+        """No param set at all -- the new mechanism must be a complete
+        no-op, exactly like the QA-003 allowlist's own unset default."""
+        self.assertTrue(self.mapping._test_isolation_permits_live_processing(self.shopify_instance))
