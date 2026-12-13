@@ -99,15 +99,35 @@ class TestShopifyProductMatching(TransactionCase):
         result = self.job._resolve_product(line(sku='NO-SUCH-SKU', barcode='4444444444444'))
         self.assertEqual(result, p)
 
-    # 8. SKU and barcode resolve to DIFFERENT products -> conflict
+    # 8. SKU and barcode resolve to DIFFERENT products, SKU match HAS its
+    # own (disagreeing) barcode -> genuine conflict, still blocked
     def test_sku_and_barcode_resolve_to_different_products_conflicts(self):
-        self._product(name='P8a', default_code='SKU-E')
+        self._product(name='P8a', default_code='SKU-E', barcode='5555555555556')
         self._product(name='P8b', barcode='5555555555555')
         with self.assertRaises(ValueError) as ctx:
             self.job._resolve_product(line(sku='SKU-E', barcode='5555555555555'))
         self.assertIn('resolve to different Odoo products', str(ctx.exception))
         self.assertIn('SKU-E', str(ctx.exception))
         self.assertIn('5555555555555', str(ctx.exception))
+
+    # 8b. UNIFIED-005: SKU uniquely matches a product with NO barcode of its
+    # own -> SKU wins even though the incoming barcode belongs elsewhere
+    def test_sku_fallback_when_sku_matched_product_has_no_barcode(self):
+        p8a = self._product(name='P8a-fallback', default_code='SKU-E2')
+        self._product(name='P8b-fallback', barcode='5555555555557')
+        result = self.job._resolve_product(line(sku='SKU-E2', barcode='5555555555557'))
+        self.assertEqual(result, p8a)
+
+    # 8c. UNIFIED-005 does not apply when the SKU itself is ambiguous: even
+    # if every SKU-sharing product has no barcode, nothing disambiguates
+    # which one is "the" match, so this must still be blocked
+    def test_sku_fallback_does_not_apply_when_sku_itself_is_ambiguous(self):
+        self._product(name='P8d1', default_code='SKU-DUP-NOBARCODE')
+        self._product(name='P8d2', default_code='SKU-DUP-NOBARCODE')
+        self._product(name='P8d3', barcode='5555555555558')
+        with self.assertRaises(ValueError) as ctx:
+            self.job._resolve_product(line(sku='SKU-DUP-NOBARCODE', barcode='5555555555558'))
+        self.assertIn('resolve to different Odoo products', str(ctx.exception))
 
     # 9. Duplicate SKU, no barcode given -> ambiguous
     def test_duplicate_sku_without_barcode_is_ambiguous(self):
@@ -185,19 +205,23 @@ class TestShopifyProductMatching(TransactionCase):
             self.job._resolve_product(line(sku='DOES-NOT-EXIST'))
         self.assertEqual(self.env['product.product'].search_count([]), count_before)
 
-    # 18. Existing product identifiers are never modified to force a match
+    # 18. Existing product identifiers are never modified to force a match.
+    # by_sku is given its OWN (disagreeing) barcode so this remains a real,
+    # blocked conflict under UNIFIED-005's fallback rule -- the fallback only
+    # trusts a SKU match whose product has NO barcode at all (see test 8b).
     def test_existing_product_identifiers_never_modified(self):
-        by_sku = self._product(name='P18-by-sku', default_code='SKU-STABLE')
+        by_sku = self._product(name='P18-by-sku', default_code='SKU-STABLE', barcode='8888888888889')
         by_barcode = self._product(name='P18-by-barcode', barcode='8888888888888')
         with self.assertRaises(ValueError):
-            # SKU and barcode point at two disjoint products -- a real
-            # conflict, not something this method may "fix" by rewriting
-            # either product's identifiers to make them agree.
+            # SKU and barcode point at two disjoint products, and the SKU
+            # match's own barcode disagrees -- a real conflict, not
+            # something this method may "fix" by rewriting either
+            # product's identifiers to make them agree.
             self.job._resolve_product(line(sku='SKU-STABLE', barcode='8888888888888'))
         by_sku.invalidate_recordset()
         by_barcode.invalidate_recordset()
         self.assertEqual(by_sku.default_code, 'SKU-STABLE')
-        self.assertFalse(by_sku.barcode)
+        self.assertEqual(by_sku.barcode, '8888888888889')
         self.assertEqual(by_barcode.barcode, '8888888888888')
         self.assertFalse(by_barcode.default_code)
 

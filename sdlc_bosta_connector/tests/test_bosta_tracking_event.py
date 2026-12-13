@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
 from odoo.addons.sdlc_bosta_connector.models import bosta_state
@@ -198,6 +199,77 @@ class TestBostaTrackingEvent(TransactionCase):
         self.assertEqual(picking.state, 'done')
         self.assertEqual(picking.bosta_shipment_state, 'delivered')
         self.assertTrue(picking.bosta_delivered_at)
+
+    def test_delivered_state_validates_even_with_sms_confirmation_enabled(self):
+        """QA-001: core ``stock_sms`` intercepts ``button_validate()`` with a
+        confirmation-wizard action whenever the company has SMS delivery-text
+        validation enabled (the company default) and the partner has a phone
+        set -- which describes every Bosta delivery here. That interception
+        is normally invisible under the test runner only because
+        ``odoo.modules.module.current_test`` is True during tests, which
+        ``_check_warn_sms`` special-cases. This test forces that flag off for
+        one call, simulating a real (non-test) run, to prove
+        ``_validate_picking``'s own ``skip_sms=True`` context is what
+        actually prevents the picking from getting stuck in ``assigned``
+        with ``bosta_shipment_state`` already reading "delivered" -- a
+        split-brain state a warehouse would have no automatic way to notice.
+        """
+        self.env.company.write({'stock_text_confirmation': True, 'stock_confirmation_type': 'sms'})
+        picking = self._booked_unvalidated_picking(tracking='BST-TRACK-SMS', delivery_id='dlv-sms')
+        self.assertNotEqual(picking.state, 'done')
+
+        with patch('odoo.addons.stock_sms.models.stock_picking.modules.module.current_test', False):
+            self._queue_and_run(self._event(
+                bosta_state.STATE_DELIVERED, tracking='BST-TRACK-SMS', delivery_id='dlv-sms',
+            ))
+
+        self.assertEqual(picking.state, 'done', "must not be left stuck behind an unattended SMS wizard")
+        self.assertEqual(picking.bosta_shipment_state, 'delivered')
+
+    def test_delivered_state_never_reports_success_behind_an_unhandled_wizard(self):
+        """QA-002: ``skip_sms``/``skip_backorder`` close the two KNOWN wizard
+        paths, but ``_validate_picking`` must never simply trust that
+        ``button_validate()`` completed. Simulates some OTHER, unhandled
+        wizard by making ``button_validate()`` return an action dict instead
+        of validating -- the job must retry (never reach ``done``), and the
+        premature ``bosta_shipment_state='delivered'`` write made earlier in
+        the same transaction must roll back with it, not stick around while
+        the picking itself never actually validated.
+        """
+        picking = self._booked_unvalidated_picking(tracking='BST-TRACK-WIZ', delivery_id='dlv-wiz')
+        shipment_state_before = picking.bosta_shipment_state
+
+        with patch('odoo.addons.stock.models.stock_picking.StockPicking.button_validate',
+                   return_value={'type': 'ir.actions.act_window', 'res_model': 'some.other.wizard'}):
+            job = self._queue_and_run(self._event(
+                bosta_state.STATE_DELIVERED, tracking='BST-TRACK-WIZ', delivery_id='dlv-wiz',
+            ))
+
+        picking.invalidate_recordset()
+        self.assertNotEqual(picking.state, 'done', "must never report validation success behind an unhandled wizard")
+        self.assertEqual(picking.bosta_shipment_state, shipment_state_before,
+                          "the premature 'delivered' write must roll back with the failed validation, not stick")
+        self.assertIn(job.state, ('draft', 'failed'))
+        self.assertTrue(job.last_error_message)
+
+    def test_delivered_state_retries_on_a_genuine_validation_error(self):
+        """A real exception from button_validate() (e.g. a stock-level
+        validation error) must flow through the EXISTING retry/error
+        mechanism -- never silently swallowed, never reported as done."""
+        picking = self._booked_unvalidated_picking(tracking='BST-TRACK-ERR', delivery_id='dlv-err')
+        shipment_state_before = picking.bosta_shipment_state
+
+        with patch('odoo.addons.stock.models.stock_picking.StockPicking.button_validate',
+                   side_effect=UserError("Simulated validation error")):
+            job = self._queue_and_run(self._event(
+                bosta_state.STATE_DELIVERED, tracking='BST-TRACK-ERR', delivery_id='dlv-err',
+            ))
+
+        picking.invalidate_recordset()
+        self.assertNotEqual(picking.state, 'done')
+        self.assertEqual(picking.bosta_shipment_state, shipment_state_before)
+        self.assertIn(job.state, ('draft', 'failed'))
+        self.assertIn('Simulated validation error', job.last_error_message)
 
     def test_returned_state_cancels_order_and_picking_when_not_yet_validated(self):
         """A refused parcel: nothing was ever deducted from stock, so there

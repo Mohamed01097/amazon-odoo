@@ -13,6 +13,7 @@ import logging
 from datetime import timedelta
 
 from odoo import _, api, fields, models
+from odoo.exceptions import UserError
 
 from . import bosta_state
 
@@ -220,11 +221,43 @@ class BostaTrackingEventJob(models.Model):
         carries no per-item detail, and a partial Bosta delivery is not a
         case this account's contract currently supports (see Known
         Limitations).
+
+        ``skip_sms=True`` is required alongside ``skip_backorder``: core
+        ``stock_sms`` intercepts ``button_validate()`` with a confirmation
+        wizard whenever the company has SMS delivery-text validation
+        enabled (true by default) and the partner has a phone set --
+        ``button_validate()`` then returns that wizard's action dict
+        instead of actually validating, and nothing here inspects that
+        return value, so the picking would silently stay stuck in
+        ``assigned`` while ``bosta_shipment_state`` already reads
+        "delivered". No human is present in this automated callback path
+        to dismiss an SMS prompt, so it must never be raised here.
+
+        QA-002: ``skip_sms``/``skip_backorder`` close the two wizard paths
+        known today, but neither this method nor its caller may simply
+        trust that ``button_validate()`` completed -- any OTHER wizard
+        action (a different confirmation this picking's own carrier/company
+        configuration happens to trigger) or a validation error must be
+        caught the same way: never reported as success. After the call,
+        the picking's actual ``state`` is the only thing trusted. If it is
+        not ``done``, this raises so the caller's own savepoint rolls back
+        the premature ``bosta_shipment_state`` write and the EXISTING
+        retry/error-reporting mechanism (``_mark_failed``) takes over --
+        never silently reporting a validation that did not really happen.
         """
         self.ensure_one()
         for move in picking.move_ids.filtered(lambda m: m.state not in ('done', 'cancel')):
             move.quantity = move.product_uom_qty
-        picking.sudo().with_context(skip_backorder=True).button_validate()
+        picking.sudo().with_context(skip_backorder=True, skip_sms=True).button_validate()
+        picking.invalidate_recordset(['state'])
+        if picking.state != 'done':
+            raise UserError(_(
+                "Bosta reported delivery %(name)s, but validating it did not "
+                "complete (picking is still '%(state)s' -- likely blocked by "
+                "an unhandled confirmation wizard or a validation error). "
+                "Deferring so this is retried rather than reported as done.",
+                name=picking.name, state=picking.state,
+            ))
 
     def _cancel_order_and_picking(self, picking):
         """Cancel the delivery and its sale order for a refused parcel.

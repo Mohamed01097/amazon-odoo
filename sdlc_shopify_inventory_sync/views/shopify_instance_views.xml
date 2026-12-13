@@ -1,0 +1,68 @@
+<odoo>
+    <record id="view_shopify_instance_form_inventory_sync" model="ir.ui.view">
+        <field name="name">shopify.instance.form.inventory.sync</field>
+        <field name="model">shopify.instance</field>
+        <field name="inherit_id" ref="sdlc_shopify_connector.view_shopify_instance_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//header" position="inside">
+                <button name="action_fetch_shopify_locations" type="object"
+                        string="Fetch Shopify Locations" class="btn-secondary"/>
+                <button name="action_resolve_inventory_mappings" type="object"
+                        string="Resolve Inventory Mappings" class="btn-secondary"/>
+                <button name="action_preview_inventory_sync" type="object"
+                        string="Preview Inventory Synchronization" class="btn-secondary"/>
+                <button name="action_pause_inventory_publishing" type="object"
+                        string="Pause Inventory Publishing" class="btn-secondary"
+                        invisible="not inventory_sync_enabled or inventory_sync_paused"/>
+                <button name="action_resume_inventory_publishing" type="object"
+                        string="Resume Inventory Publishing" class="btn-secondary"
+                        invisible="not inventory_sync_paused"/>
+            </xpath>
+            <xpath expr="//field[@name='last_recovery_checkpoint_at']/parent::group" position="after">
+                <group string="Inventory Synchronization">
+                    <group>
+                        <field name="inventory_sync_enabled"/>
+                        <field name="inventory_sync_dry_run"/>
+                        <field name="inventory_sync_paused" readonly="1"/>
+                        <field name="inventory_source_location_ids" widget="many2many_tags"/>
+                        <field name="inventory_location_id"/>
+                    </group>
+                    <group>
+                        <field name="inventory_sync_debounce_seconds"/>
+                        <field name="inventory_sync_max_debounce_seconds"/>
+                        <field name="inventory_sync_defer_minutes"/>
+                        <field name="inventory_sync_import_freshness_minutes"/>
+                        <field name="last_inventory_reconciliation_at" readonly="1"/>
+                    </group>
+                </group>
+                <group string="Inventory Sync Status">
+                    <button name="%(action_shopify_inventory_mapping)d" type="action"
+                            string="Inventory Mappings" class="oe_stat_button" icon="fa-link"
+                            context="{'search_default_instance_id': id}">
+                        <field name="inventory_mapping_count" widget="statinfo" string="Mappings"/>
+                    </button>
+                    <button name="%(action_shopify_inventory_mapping_pending)d" type="action"
+                            string="Pending" class="oe_stat_button" icon="fa-clock-o"
+                            context="{'search_default_instance_id': id}">
+                        <field name="inventory_pending_count" widget="statinfo" string="Pending"/>
+                    </button>
+                    <button name="%(action_shopify_inventory_mapping_deferred)d" type="action"
+                            string="Deferred" class="oe_stat_button" icon="fa-pause"
+                            context="{'search_default_instance_id': id}">
+                        <field name="inventory_deferred_count" widget="statinfo" string="Deferred"/>
+                    </button>
+                    <button name="%(action_shopify_inventory_mapping_failed)d" type="action"
+                            string="Failed" class="oe_stat_button" icon="fa-exclamation-triangle"
+                            context="{'search_default_instance_id': id}">
+                        <field name="inventory_failed_count" widget="statinfo" string="Failed"/>
+                    </button>
+                    <button name="%(action_shopify_inventory_mapping_needs_review)d" type="action"
+                            string="Needs Review" class="oe_stat_button" icon="fa-user-md"
+                            context="{'search_default_instance_id': id}">
+                        <field name="inventory_needs_review_count" widget="statinfo" string="Needs Review"/>
+                    </button>
+                </group>
+            </xpath>
+        </field>
+    </record>
+</odoo>

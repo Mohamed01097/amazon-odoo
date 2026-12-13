@@ -1,0 +1,31 @@
+<odoo noupdate="1">
+    <record id="cron_shopify_process_inventory_sync_jobs" model="ir.cron">
+        <field name="name">Shopify: Process Inventory Sync Jobs</field>
+        <field name="model_id" ref="model_shopify_inventory_mapping"/>
+        <field name="state">code</field>
+        <field name="code">model.cron_process_pending()</field>
+        <field name="interval_number">1</field>
+        <field name="interval_type">minutes</field>
+        <field name="active" eval="False"/>
+    </record>
+
+    <record id="cron_shopify_reconcile_inventory" model="ir.cron">
+        <field name="name">Shopify: Reconcile Inventory</field>
+        <field name="model_id" ref="model_shopify_inventory_mapping"/>
+        <field name="state">code</field>
+        <field name="code">model.cron_reconcile()</field>
+        <field name="interval_number">30</field>
+        <field name="interval_type">minutes</field>
+        <field name="active" eval="False"/>
+    </record>
+
+    <record id="cron_shopify_cleanup_inventory_sync_jobs" model="ir.cron">
+        <field name="name">Shopify: Clean Up Inventory Sync Jobs</field>
+        <field name="model_id" ref="model_shopify_inventory_mapping"/>
+        <field name="state">code</field>
+        <field name="code">model.cron_cleanup_old_sync_logs()</field>
+        <field name="interval_number">1</field>
+        <field name="interval_type">days</field>
+        <field name="active" eval="False"/>
+    </record>
+</odoo>

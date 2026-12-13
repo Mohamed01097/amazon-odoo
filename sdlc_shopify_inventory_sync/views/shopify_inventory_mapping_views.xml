@@ -1,0 +1,152 @@
+<odoo>
+    <record id="view_shopify_inventory_mapping_list" model="ir.ui.view">
+        <field name="name">shopify.inventory.mapping.list</field>
+        <field name="model">shopify.inventory.mapping</field>
+        <field name="arch" type="xml">
+            <list string="Shopify Inventory Mappings">
+                <field name="product_id"/>
+                <field name="shopify_sku"/>
+                <field name="product_barcode"/>
+                <field name="computed_on_hand" string="On Hand"/>
+                <field name="computed_reserved" string="Reserved"/>
+                <field name="computed_free_to_use" string="Free to Use (proposed)"/>
+                <field name="last_pushed_quantity" string="Last Published Quantity"/>
+                <field name="last_observed_quantity" string="Observed Shopify Available"/>
+                <field name="last_observed_at" string="Observed At"/>
+                <field name="mapping_state" widget="badge"
+                       decoration-success="mapping_state == 'active'"
+                       decoration-danger="mapping_state == 'error'"/>
+                <field name="queue_state" widget="badge" string="Safety Status"
+                       decoration-success="queue_state in ('done', 'previewed')"
+                       decoration-warning="queue_state in ('pending', 'processing', 'deferred') and not requires_admin_review"
+                       decoration-danger="queue_state == 'failed' or requires_admin_review"/>
+                <field name="requires_admin_review" string="Needs Review" readonly="1" optional="show"/>
+                <field name="last_queue_error" string="Deferral / Error Reason" optional="hide"/>
+                <field name="last_pushed_at" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_shopify_inventory_mapping_form" model="ir.ui.view">
+        <field name="name">shopify.inventory.mapping.form</field>
+        <field name="model">shopify.inventory.mapping</field>
+        <field name="arch" type="xml">
+            <form string="Shopify Inventory Mapping">
+                <header>
+                    <button name="action_resolve_mapping" type="object" string="Resolve Mapping" class="btn-secondary"/>
+                    <button name="action_retry" type="object" string="Retry" class="btn-primary"
+                            invisible="queue_state != 'failed'"/>
+                    <button name="action_mark_reconciled_by_admin" type="object" string="Mark Reconciled (Admin)" class="btn-warning"
+                            invisible="not requires_admin_review"
+                            groups="sdlc_shopify_connector.group_shopify_manager"
+                            confirm="Confirm that this quantity discrepancy has been reviewed and reconciled. This does NOT publish anything by itself -- it only allows the next normal processing cycle to re-evaluate from scratch."/>
+                </header>
+                <sheet>
+                    <group>
+                        <group string="Mapping">
+                            <field name="instance_id"/>
+                            <field name="product_id"/>
+                            <field name="shopify_sku"/>
+                            <field name="product_barcode"/>
+                            <field name="shopify_variant_gid"/>
+                            <field name="shopify_inventory_item_gid"/>
+                            <field name="shopify_item_tracked"/>
+                            <field name="resolved_location_id"/>
+                            <field name="mapping_state"/>
+                            <field name="mapping_error_message" invisible="mapping_state != 'error'"/>
+                        </group>
+                        <group string="Quantity">
+                            <field name="computed_on_hand" string="Odoo On Hand"/>
+                            <field name="computed_reserved" string="Odoo Reserved"/>
+                            <field name="computed_free_to_use" string="Odoo Free to Use"/>
+                            <field name="last_pushed_quantity" string="Last Published Quantity"/>
+                            <field name="last_pushed_at"/>
+                            <field name="last_observed_quantity" string="Observed Shopify Available"/>
+                            <field name="last_observed_at" string="Observed At"/>
+                        </group>
+                    </group>
+                    <group string="Queue State">
+                        <group>
+                            <field name="queue_state" string="Safety Status"/>
+                            <field name="last_safety_status"/>
+                            <field name="generation"/>
+                            <field name="claimed_generation"/>
+                            <field name="next_run_at"/>
+                            <field name="first_dirty_at"/>
+                        </group>
+                        <group>
+                            <field name="retry_count"/>
+                            <field name="trigger_source"/>
+                            <field name="last_queue_error" string="Deferral / Error Reason"/>
+                            <field name="idempotency_pending"/>
+                            <field name="current_idempotency_key" groups="base.group_no_one"/>
+                            <field name="pending_quantity" invisible="not idempotency_pending"/>
+                            <field name="pending_change_from_quantity" invisible="not idempotency_pending"/>
+                            <field name="requires_admin_review"/>
+                            <field name="admin_review_reason" invisible="not requires_admin_review"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_shopify_inventory_mapping_search" model="ir.ui.view">
+        <field name="name">shopify.inventory.mapping.search</field>
+        <field name="model">shopify.inventory.mapping</field>
+        <field name="arch" type="xml">
+            <search string="Shopify Inventory Mappings">
+                <field name="product_id"/>
+                <field name="shopify_sku"/>
+                <field name="instance_id"/>
+                <filter name="pending" string="Pending" domain="[('queue_state', '=', 'pending')]"/>
+                <filter name="deferred" string="Deferred" domain="[('queue_state', '=', 'deferred')]"/>
+                <filter name="failed" string="Failed" domain="[('queue_state', '=', 'failed')]"/>
+                <filter name="needs_admin_review" string="Needs Admin Review" domain="[('requires_admin_review', '=', True)]"/>
+                <group>
+                    <filter name="group_instance" string="Connection" context="{'group_by': 'instance_id'}"/>
+                    <filter name="group_queue_state" string="Queue State" context="{'group_by': 'queue_state'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_shopify_inventory_mapping" model="ir.actions.act_window">
+        <field name="name">Inventory Mappings</field>
+        <field name="res_model">shopify.inventory.mapping</field>
+        <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_shopify_inventory_mapping_search"/>
+    </record>
+
+    <record id="action_shopify_inventory_mapping_pending" model="ir.actions.act_window">
+        <field name="name">Pending Inventory Sync Jobs</field>
+        <field name="res_model">shopify.inventory.mapping</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('queue_state', '=', 'pending')]</field>
+        <field name="search_view_id" ref="view_shopify_inventory_mapping_search"/>
+    </record>
+
+    <record id="action_shopify_inventory_mapping_deferred" model="ir.actions.act_window">
+        <field name="name">Deferred Inventory Sync Jobs</field>
+        <field name="res_model">shopify.inventory.mapping</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('queue_state', '=', 'deferred')]</field>
+        <field name="search_view_id" ref="view_shopify_inventory_mapping_search"/>
+    </record>
+
+    <record id="action_shopify_inventory_mapping_failed" model="ir.actions.act_window">
+        <field name="name">Failed Inventory Sync Jobs</field>
+        <field name="res_model">shopify.inventory.mapping</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('queue_state', '=', 'failed')]</field>
+        <field name="search_view_id" ref="view_shopify_inventory_mapping_search"/>
+    </record>
+
+    <record id="action_shopify_inventory_mapping_needs_review" model="ir.actions.act_window">
+        <field name="name">Inventory Sync Jobs Needing Admin Review</field>
+        <field name="res_model">shopify.inventory.mapping</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('requires_admin_review', '=', True)]</field>
+        <field name="search_view_id" ref="view_shopify_inventory_mapping_search"/>
+    </record>
+</odoo>

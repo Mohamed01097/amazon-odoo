@@ -396,6 +396,7 @@ class ShopifyOrderImportJob(models.Model):
                     fill_vals['phone'] = phone
                 if fill_vals:
                     partner.sudo().write(fill_vals)
+                self._maybe_resolve_bosta_location(partner)
                 return partner
 
         partner = Partner.create({
@@ -405,7 +406,49 @@ class ShopifyOrderImportJob(models.Model):
             'company_id': False,
             **address_vals,
         })
+        self._maybe_resolve_bosta_location(partner)
         return partner
+
+    def _maybe_resolve_bosta_location(self, partner):
+        """Resolve Bosta City/Zone/District on import, if Bosta is installed.
+
+        Exact port of the Wix connector's own ``_maybe_resolve_bosta_location``
+        (SHOPIFY-008: reuse, not redesign, the established pattern). This
+        module has no manifest dependency on any carrier module, so the call
+        is duck-typed: if ``sdlc_bosta_connector`` is not installed,
+        ``bosta.instance`` is not a registered model and this is a silent
+        no-op.
+
+        Resolving here, at import time, rather than lazily inside a Bosta
+        shipment job's own savepoint, means a failed booking attempt still
+        leaves the resolved (or correctly left-unresolved) City/Zone/District
+        visible on the contact for a human to see and correct -- exactly the
+        reasoning already documented in the Wix connector for this choice.
+
+        Known, inherited limitation (not introduced here): for an existing
+        contact matched by email, address fields are filled only where
+        blank (see ``_resolve_partner``), so a repeat customer whose new
+        order ships to a genuinely different address will not get that new
+        address's Bosta location -- the contact's first-ever resolution
+        persists. This is the same trade-off the Wix connector already
+        makes for the same reason (never overwrite a manually-curated
+        contact); fixing it is a redesign question for a future phase, not
+        something to special-case here.
+        """
+        self.ensure_one()
+        if 'bosta.instance' not in self.env:
+            return
+        instance = self.env['bosta.instance'].sudo().search(
+            [('active', '=', True)], limit=1,
+        )
+        if not instance:
+            return
+        try:
+            partner._resolve_bosta_location(instance)
+        except Exception:  # noqa: BLE001 - must never block order import
+            _logger.exception(
+                "Could not resolve Bosta location for partner %s", partner.id,
+            )
 
     def _build_partner_address_vals(self, address):
         """Map a Shopify ``MailingAddress`` onto ``res.partner`` address fields."""
@@ -498,7 +541,12 @@ class ShopifyOrderImportJob(models.Model):
         - Both identifiers present, both resolve, and they share exactly one
           common product -> that product (this covers both "they fully
           agree" and "each alone was ambiguous but together aren't").
-        - Both present, both resolve, but share zero common products ->
+        - Both present, both resolve to disjoint products, and the SKU
+          uniquely matches a product with NO barcode configured ->
+          owner-approved SKU fallback (UNIFIED-005): the SKU match is
+          trusted and the unrelated barcode-matched product is ignored.
+        - Both present, both resolve to disjoint products, and the
+          SKU-matched product DOES have a (disagreeing) barcode ->
           identifier conflict, fails.
         - One identifier present but unmatched (or missing) while the other
           uniquely matches, with no other identifier contradicting it ->
@@ -552,6 +600,24 @@ class ShopifyOrderImportJob(models.Model):
                 if len(common) == 1:
                     return common
                 if not common:
+                    # Owner-approved fallback (UNIFIED-005): a SKU that
+                    # uniquely identifies a product with NO barcode of its
+                    # own is trusted over an incoming barcode that happens
+                    # to belong to a different, unrelated product -- that
+                    # other product's barcode was never a claim about this
+                    # one. A SKU match whose product DOES have a barcode
+                    # (and it disagrees) still falls through to _conflict().
+                    if len(sku_matches) == 1 and not sku_matches.barcode:
+                        _logger.info(
+                            "Shopify line %s: SKU %s uniquely matches Odoo "
+                            "product id %s which has no barcode configured; "
+                            "accepting the SKU match even though the "
+                            "incoming barcode %s resolves to a different "
+                            "product (owner-approved SKU fallback rule, "
+                            "UNIFIED-005).",
+                            name, sku, sku_matches.id, barcode,
+                        )
+                        return sku_matches
                     raise _conflict()
                 raise _ambiguous(_(
                     "both identifiers still match more than one common product"

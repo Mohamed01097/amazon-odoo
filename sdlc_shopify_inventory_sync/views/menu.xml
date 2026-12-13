@@ -1,0 +1,8 @@
+<odoo>
+    <menuitem id="menu_shopify_inventory_mapping" name="Inventory Mappings"
+              parent="sdlc_shopify_connector.menu_shopify_operations"
+              action="action_shopify_inventory_mapping" sequence="30"/>
+    <menuitem id="menu_shopify_inventory_location" name="Shopify Locations"
+              parent="sdlc_shopify_connector.menu_shopify_configuration"
+              action="action_shopify_inventory_location" sequence="20"/>
+</odoo>
