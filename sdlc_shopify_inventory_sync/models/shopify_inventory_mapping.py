@@ -43,6 +43,7 @@ SHOPIFY-INV-003 safety model, replacing the SHOPIFY-INV-002 version:
 import hashlib
 import json
 import logging
+import time
 import uuid
 from datetime import timedelta
 
@@ -263,6 +264,17 @@ class ShopifyInventoryMapping(models.Model):
     )
     last_observed_at = fields.Datetime(readonly=True)
 
+    # -- Performance instrumentation (QA-006) -----------------------------
+    processing_started_at = fields.Datetime(
+        readonly=True, help="Set when a worker claims this row; cleared once "
+                             "the attempt reaches done/deferred/failed.",
+    )
+    last_sync_duration_seconds = fields.Float(
+        readonly=True, help="Wall-clock seconds from first_dirty_at (the "
+                             "committed stock change) to the most recent "
+                             "done/deferred/failed outcome for this row.",
+    )
+
     _shopify_inventory_mapping_unique = models.Constraint(
         'UNIQUE (instance_id, product_id)',
         'A Shopify inventory mapping already exists for this product on this connection.',
@@ -308,6 +320,16 @@ class ShopifyInventoryMapping(models.Model):
         """
         if not config['test_enable']:
             self.env.cr.commit()
+
+    def _duration_since_dirty_seconds(self):
+        """QA-006: wall-clock seconds from the committed stock change that
+        made this row dirty to right now. Returns 0.0 if first_dirty_at is
+        unset (e.g. a row processed before ever being marked dirty, such
+        as the very first dry-run preview)."""
+        self.ensure_one()
+        if not self.first_dirty_at:
+            return 0.0
+        return (fields.Datetime.now() - self.first_dirty_at).total_seconds()
 
     def _guarded_write(self, vals):
         """Write-back that is a silent no-op if this worker's claim has
@@ -567,24 +589,99 @@ class ShopifyInventoryMapping(models.Model):
         """Atomic, race-safe re-arm: a plain UPDATE, not a read-modify-write,
         so two concurrent stock operations touching the same product can
         never lose one another's bump.
+
+        QA-006: ``next_run_at`` is now capped against ``first_dirty_at +
+        max_debounce_seconds`` -- previously that field existed but was
+        never read anywhere, so continuous stock churn on one product
+        could re-arm the debounce window forever and postpone
+        synchronization indefinitely. Also schedules an ``ir.cron``
+        trigger (see ``_schedule_cron_wakeup``) so a worker that is
+        already asleep does not have to wait for its own ~60s poll floor
+        once this row is actually ready to be claimed.
         """
         self.ensure_one()
         instance = self.instance_id
         now = fields.Datetime.now()
-        next_run_at = now + timedelta(seconds=instance.inventory_sync_debounce_seconds)
+        debounce_until = now + timedelta(seconds=instance.inventory_sync_debounce_seconds)
         self.env.cr.execute("""
             UPDATE shopify_inventory_mapping
                SET generation = generation + 1,
                    queue_state = 'pending',
-                   next_run_at = %s,
                    first_dirty_at = COALESCE(
                        CASE WHEN queue_state IN ('pending', 'processing') THEN first_dirty_at END,
-                       %s
+                       %(now)s
                    ),
-                   trigger_source = %s
-             WHERE id = %s
-        """, (next_run_at, now, trigger_source, self.id))
+                   next_run_at = LEAST(
+                       %(debounce_until)s,
+                       COALESCE(
+                           CASE WHEN queue_state IN ('pending', 'processing') THEN first_dirty_at END,
+                           %(now)s
+                       ) + %(max_debounce)s * INTERVAL '1 second'
+                   ),
+                   trigger_source = %(trigger_source)s
+             WHERE id = %(id)s
+         RETURNING next_run_at
+        """, {
+            'now': now, 'debounce_until': debounce_until,
+            'max_debounce': instance.inventory_sync_max_debounce_seconds,
+            'trigger_source': trigger_source, 'id': self.id,
+        })
+        (next_run_at,) = self.env.cr.fetchone()
         self.invalidate_recordset(['generation', 'queue_state', 'next_run_at', 'first_dirty_at', 'trigger_source'])
+        self._schedule_cron_wakeup(next_run_at)
+
+    def _schedule_cron_wakeup(self, next_run_at):
+        """QA-006: request an ``ir.cron`` wakeup for this connection's
+        processing cron instead of relying solely on its own ~60-second
+        poll floor (Odoo's cron worker thread blocks in a 60s `select()`
+        and only wakes early on a Postgres NOTIFY -- see
+        ``odoo/service/server.py::cron_thread``). Scheduled via
+        ``cr.postcommit`` so a rolled-back stock change never fires a
+        wakeup for work that no longer exists, and deduplicated per
+        transaction so N quant writes in one picking don't create N
+        trigger rows for the same two timestamps.
+
+        Two timestamps are requested: ``now`` (gets an immediate NOTIFY if
+        the debounce window is already effectively zero) and
+        ``next_run_at`` (the actual debounce-elapse moment -- does not
+        itself get an immediate NOTIFY per Odoo core's own
+        ``_trigger_list``, but still registers so a worker woken by ANY
+        other activity on this database after that moment will find this
+        job ready). This does not guarantee sub-minute latency by itself
+        on a contended, single-cron-thread server -- see this change's
+        own documentation for the measured, honest limitation.
+
+        QA-006B: the callback body is wrapped in try/except. ``Cursor.
+        commit()`` (odoo/sql_db.py) calls ``self.postcommit.run()``
+        UNWRAPPED as its last step -- an exception here would propagate
+        out of ``commit()`` itself, making an otherwise fully-successful,
+        already-durably-committed stock transaction look like it failed
+        to whatever code called ``.commit()``. Scheduling this wakeup is
+        a pure latency optimization with a working fallback (the
+        periodic cron); it must never be allowed to turn a real business
+        transaction's success into an apparent failure.
+        """
+        cron = self.env.ref(
+            'sdlc_shopify_inventory_sync.cron_shopify_process_inventory_sync_jobs',
+            raise_if_not_found=False,
+        )
+        if not cron:
+            return
+        key = '_shopify_inventory_sync_cron_wakeup_scheduled'
+        if self.env.cr.postcommit.data.get(key):
+            return
+        self.env.cr.postcommit.data[key] = True
+
+        def _fire():
+            try:
+                cron.sudo()._trigger(at=[fields.Datetime.now(), next_run_at])
+            except Exception:  # noqa: BLE001 - see docstring: must never fail the caller's commit
+                _logger.exception(
+                    "Shopify inventory sync: failed to schedule a cron wakeup trigger; "
+                    "the periodic cron fallback will still pick this row up."
+                )
+
+        self.env.cr.postcommit.add(_fire)
 
     # ------------------------------------------------------------------
     # Cron: claim
@@ -625,7 +722,8 @@ class ShopifyInventoryMapping(models.Model):
                SET queue_state = 'processing',
                    claimed_generation = m.generation,
                    processing_token = md5(random()::text || clock_timestamp()::text),
-                   next_run_at = %(lease_until)s
+                   next_run_at = %(lease_until)s,
+                   processing_started_at = %(now)s
              WHERE m.id IN (SELECT id FROM claimable)
          RETURNING m.id
         """, {'now': now, 'lease_until': lease_until, 'limit': limit})
@@ -634,18 +732,45 @@ class ShopifyInventoryMapping(models.Model):
             # The claim above is raw SQL -- the ORM's field cache for these
             # ids must be dropped, or a field already cached earlier in
             # this environment would keep returning its pre-claim value.
-            self.browse(job_ids).invalidate_recordset(['queue_state', 'claimed_generation', 'generation', 'next_run_at', 'processing_token'])
+            self.browse(job_ids).invalidate_recordset([
+                'queue_state', 'claimed_generation', 'generation', 'next_run_at',
+                'processing_token', 'processing_started_at',
+            ])
         self._safe_commit()  # release the row locks before any network call
         if not job_ids:
             return False
         for mapping in self.browse(job_ids):
+            # QA-007: two explicitly separate phases, each in its OWN
+            # savepoint, with a real durable commit happening strictly
+            # BETWEEN them (never inside either). Phase 1 only ever
+            # writes local Odoo state (never calls Shopify); phase 2 is
+            # the one that may call Shopify and must start from a
+            # transaction with no open savepoint, since the durable
+            # pre-call commit phase 1 may have just performed would
+            # otherwise silently invalidate it (see
+            # ``_prepare_idempotent_attempt``'s docstring for the exact
+            # mechanism and how this was reproduced with real,
+            # non-mocked Postgres commits).
+            to_send = None
             try:
                 with self.env.cr.savepoint():
-                    mapping._process_one()
+                    to_send = mapping._process_one()
             except Exception as exc:  # noqa: BLE001 - recorded on the mapping, loop continues
-                _logger.exception("Shopify inventory sync job failed for mapping %s", mapping.id)
+                _logger.exception("Shopify inventory sync job failed for mapping %s (phase 1)", mapping.id)
                 mapping._mark_failed(str(exc))
-            mapping._safe_commit()
+                mapping._safe_commit()
+                continue
+            mapping._safe_commit()  # durably persist phase 1's result -- no savepoint is open here
+
+            if to_send:
+                idempotency_key, quantity, change_from_quantity = to_send
+                try:
+                    with self.env.cr.savepoint():
+                        mapping._send_and_resolve(idempotency_key, quantity, change_from_quantity, 'correction')
+                except Exception as exc:  # noqa: BLE001 - recorded on the mapping, loop continues
+                    _logger.exception("Shopify inventory sync job failed for mapping %s (phase 2)", mapping.id)
+                    mapping._mark_failed(str(exc))
+                mapping._safe_commit()
         return True
 
     # ------------------------------------------------------------------
@@ -653,7 +778,25 @@ class ShopifyInventoryMapping(models.Model):
     # ------------------------------------------------------------------
 
     def _process_one(self):
-        """The delayed-webhook race this whole method exists to close:
+        """QA-007: this method now has two distinct outcomes, surfaced to
+        ``cron_process_pending`` as a return value instead of a direct
+        call to ``_send_and_resolve``/``_prepare_idempotent_attempt``:
+
+        - ``None``: everything needed was already done (and, if anything
+          was written, already durably committed or safely re-committable
+          within THIS method's own savepoint -- nothing external was
+          called).
+        - ``(idempotency_key, quantity, change_from_quantity)``: a fresh
+          or previously-pending mutation is ready to be SENT. The actual
+          network call happens in a SEPARATE phase, after this method's
+          savepoint has been closed and its own writes durably committed
+          by the caller -- see ``cron_process_pending`` for why this
+          split exists (an external API call, and the durable pre-call
+          commit it requires, must never happen while an Odoo savepoint
+          is still open; a real COMMIT invalidates any open savepoint at
+          the Postgres level, which is exactly the bug this split fixes).
+
+        The delayed-webhook race this whole method exists to close:
 
             Last published quantity: 100. Odoo Free to Use: 100.
             Shopify accepts a 10-unit order -> Shopify available = 90.
@@ -708,9 +851,10 @@ class ShopifyInventoryMapping(models.Model):
         # An uncertain prior mutation is resolved first, with its ORIGINAL
         # key and payload -- never abandoned for a fresh recompute, and a
         # stock change that happened in the meantime must wait its turn.
+        # Nothing to prepare or commit here: the key/payload are already
+        # durably stored from the attempt that set idempotency_pending.
         if self.idempotency_pending:
-            self._resolve_pending_mutation()
-            return
+            return (self.current_idempotency_key, self.pending_quantity, self.pending_change_from_quantity)
 
         on_hand, reserved, raw_free = self._compute_free_to_use()
         try:
@@ -754,12 +898,12 @@ class ShopifyInventoryMapping(models.Model):
             self._guarded_write({
                 'last_pushed_quantity': quantity, 'last_pushed_at': fields.Datetime.now(),
                 'queue_state': 'done', 'last_safety_status': 'already_matches', 'last_queue_error': False,
+                'last_sync_duration_seconds': self._duration_since_dirty_seconds(),
             })
             return
 
         if quantity <= observed:
-            self._publish(quantity, observed)
-            return
+            return self._prepare_idempotent_attempt(quantity, observed, 'correction')
 
         # quantity > observed: an increase.
         if self.last_pushed_at and observed == self.last_pushed_quantity:
@@ -771,8 +915,7 @@ class ShopifyInventoryMapping(models.Model):
             # condition that makes an increase self-evidently safe; it is
             # never inferred from a clean recovery sweep alone (that is
             # cases A/C below, which still require an explicit approval).
-            self._publish(quantity, observed)
-            return
+            return self._prepare_idempotent_attempt(quantity, observed, 'correction')
 
         location_gid = (
             instance.inventory_location_id.shopify_location_gid
@@ -784,8 +927,7 @@ class ShopifyInventoryMapping(models.Model):
             # same stock generation, same item/location GIDs). Consumed
             # atomically with the mutation attempt so it can never be
             # reused for a different, later discrepancy.
-            self._publish(quantity, observed, consume_approval=True)
-            return
+            return self._prepare_idempotent_attempt(quantity, observed, 'correction', consume_approval=True)
 
         safe, reason, requires_review = self._verify_safe_to_increase(instance)
         if not safe:
@@ -793,7 +935,7 @@ class ShopifyInventoryMapping(models.Model):
                 observed, quantity, self.generation, self.shopify_inventory_item_gid, location_gid,
             ) if requires_review else None)
             return
-        self._publish(quantity, observed)
+        return self._prepare_idempotent_attempt(quantity, observed, 'correction')
 
     def _read_live_shopify_quantity(self):
         """Read-only. Returns None (never a guess) if the item/location
@@ -899,17 +1041,33 @@ class ShopifyInventoryMapping(models.Model):
     def _prepare_idempotent_attempt(self, quantity, change_from_quantity, reason, consume_approval=False):
         """Always a NEW key: only ever called to start a genuinely new
         logical mutation (idempotency_pending is guaranteed False on
-        entry -- an unresolved prior one is handled by
-        ``_resolve_pending_mutation`` instead, which reuses its own
-        stored key/payload directly rather than going through here).
-        Persisted and committed BEFORE the call, not after, so a crash
-        between Shopify accepting the request and Odoo recording success
-        is safe: the resolve-path retry reuses this exact key and payload.
+        entry -- an unresolved prior one is surfaced by ``_process_one``
+        directly from its own stored key/payload instead of coming
+        through here).
+
+        QA-007: this method only WRITES the prepared state -- it does
+        NOT commit. The durable commit that crash-safety depends on
+        (so a retry can reuse this exact key/payload if the process dies
+        before Shopify responds) happens in ``cron_process_pending``,
+        AFTER this method's caller's savepoint has been closed. Calling
+        ``self._safe_commit()`` from inside this method used to be the
+        bug: it executed while ``cron_process_pending``'s ``with
+        self.env.cr.savepoint():`` was still open, and a real Postgres
+        COMMIT unconditionally ends the whole transaction -- silently
+        invalidating that open savepoint, so the savepoint's own
+        eventual RELEASE/ROLLBACK TO on exit failed with
+        ``InvalidSavepointSpecification``, even though the mutation
+        itself had already been safely, durably committed. Reproduced
+        with real (non-mocked) Postgres commits before this fix.
 
         ``consume_approval`` clears a QA-005 increase approval in this
         SAME write -- atomic with committing to the mutation attempt, so
         an approval can never be left dangling to be mistakenly reused
         for a later, different discrepancy.
+
+        Returns ``(idempotency_key, quantity, change_from_quantity)`` --
+        the exact triple ``cron_process_pending`` must pass to
+        ``_send_and_resolve`` in the next, separate phase.
         """
         self.ensure_one()
         canonical = json.dumps({
@@ -944,26 +1102,7 @@ class ShopifyInventoryMapping(models.Model):
                 approved_increase_at=None,
             )
         self._guarded_write(vals)
-        self._safe_commit()
-        return new_key
-
-    def _publish(self, quantity, change_from_quantity, consume_approval=False):
-        self.ensure_one()
-        idempotency_key = self._prepare_idempotent_attempt(
-            quantity, change_from_quantity, 'correction', consume_approval=consume_approval)
-        self._send_and_resolve(idempotency_key, quantity, change_from_quantity, 'correction')
-
-    def _resolve_pending_mutation(self):
-        """Re-sends the EXACT same mutation this mapping already has an
-        unresolved attempt for, using its stored key and payload verbatim
-        -- never a fresh recompute, and never a different payload, until
-        this one is definitely resolved one way or the other.
-        """
-        self.ensure_one()
-        self._send_and_resolve(
-            self.current_idempotency_key, self.pending_quantity,
-            self.pending_change_from_quantity, 'correction',
-        )
+        return (new_key, quantity, change_from_quantity)
 
     def _send_and_resolve(self, idempotency_key, quantity, change_from_quantity, reason):
         self.ensure_one()
@@ -981,6 +1120,7 @@ class ShopifyInventoryMapping(models.Model):
                 'changeFromQuantity': change_from_quantity,
             }],
         }
+        api_start = time.monotonic()
         try:
             data = instance._graphql(INVENTORY_SET_QUANTITIES_MUTATION, {
                 'input': mutation_input, 'idempotencyKey': idempotency_key,
@@ -1041,11 +1181,18 @@ class ShopifyInventoryMapping(models.Model):
             self._handle_stale_conflict()
             return
 
-        log.log_success(_("Published quantity %(qty)s (changeFromQuantity=%(cfq)s).", qty=quantity, cfq=change_from_quantity))
+        api_seconds = time.monotonic() - api_start
+        duration = self._duration_since_dirty_seconds()
+        log.log_success(_(
+            "Published quantity %(qty)s (changeFromQuantity=%(cfq)s) in %(duration).1fs "
+            "end-to-end (API request: %(api).3fs).",
+            qty=quantity, cfq=change_from_quantity, duration=duration, api=api_seconds,
+        ))
         vals = {
             'last_pushed_quantity': quantity, 'last_pushed_at': fields.Datetime.now(),
             'retry_count': 0, 'last_queue_error': False, 'last_safety_status': 'published',
             'idempotency_pending': False,  # resolved: definite success
+            'last_sync_duration_seconds': duration,
         }
         if self.generation != self.pending_generation:
             # Something changed this product's stock either while we were
@@ -1084,6 +1231,7 @@ class ShopifyInventoryMapping(models.Model):
             'next_run_at': fields.Datetime.now() + timedelta(minutes=self.instance_id.inventory_sync_defer_minutes),
             'last_safety_status': 'deferred' if not requires_admin_review else 'needs_admin_review',
             'last_queue_error': reason,
+            'last_sync_duration_seconds': self._duration_since_dirty_seconds(),
         }
         if requires_admin_review:
             vals.update(requires_admin_review=True, admin_review_reason=reason)
@@ -1187,7 +1335,10 @@ class ShopifyInventoryMapping(models.Model):
         """
         self.ensure_one()
         retry_count = self.retry_count + 1
-        vals = {'retry_count': retry_count, 'last_queue_error': error_message, 'last_safety_status': 'failed'}
+        vals = {
+            'retry_count': retry_count, 'last_queue_error': error_message, 'last_safety_status': 'failed',
+            'last_sync_duration_seconds': self._duration_since_dirty_seconds(),
+        }
         if not retryable or retry_count >= MAX_RETRY_COUNT:
             vals.update(queue_state='failed', next_run_at=False)
         else:

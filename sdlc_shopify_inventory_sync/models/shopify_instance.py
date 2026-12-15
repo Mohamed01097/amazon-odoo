@@ -55,9 +55,16 @@ class ShopifyInstance(models.Model):
              "never typed in by hand.",
     )
     inventory_sync_debounce_seconds = fields.Integer(
-        'Debounce Window (seconds)', default=30,
+        'Debounce Window (seconds)', default=5,
         help="A product with rapid successive stock changes is published "
-             "once, after this many quiet seconds -- not once per change.",
+             "once, after this many quiet seconds -- not once per change. "
+             "QA-006: lowered from 30s to 5s -- this window is pure added "
+             "latency on every sync with no safety role (it only coalesces "
+             "bursts), so it is the one delay this module can shrink "
+             "unconditionally. Keep it well above zero: a value of 0 would "
+             "re-trigger a live Shopify read/mutation attempt for every "
+             "single stock.quant write in a multi-line transaction instead "
+             "of coalescing them into one.",
     )
     inventory_sync_max_debounce_seconds = fields.Integer(
         'Maximum Debounce (seconds)', default=120,

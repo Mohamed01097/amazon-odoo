@@ -1450,3 +1450,414 @@ class TestIsolationModeQA005(_InventorySyncBase):
         """No param set at all -- the new mechanism must be a complete
         no-op, exactly like the QA-003 allowlist's own unset default."""
         self.assertTrue(self.mapping._test_isolation_permits_live_processing(self.shopify_instance))
+
+
+@tagged('post_install', '-at_install')
+class TestPerformanceQA006(_InventorySyncBase):
+    """QA-006: debounce ceiling enforcement, cron-wakeup scheduling, and
+    timing instrumentation. No live network call is ever reachable here --
+    same mocking seam as the rest of this file.
+    """
+
+    def test_reduced_debounce_default_is_5_seconds(self):
+        # The base fixture deliberately overrides this to 0 for test
+        # determinism elsewhere in this file -- check the real field
+        # default on a freshly created instance instead.
+        fresh = self.env['shopify.instance'].create({
+            'name': 'Debounce Default Check', 'shop_domain': 'debounce-default.myshopify.com',
+            'client_id': 'cid', 'client_secret': 'csecret',
+        })
+        self.assertEqual(fresh.inventory_sync_debounce_seconds, 5)
+
+    def test_mark_dirty_respects_the_configured_debounce_window(self):
+        self.shopify_instance.write({'inventory_sync_debounce_seconds': 5})
+        mapping = self._active_mapping()
+        before = fields.Datetime.now()
+        mapping._mark_dirty('manual')
+        mapping.invalidate_recordset()
+        delta = (mapping.next_run_at - before).total_seconds()
+        self.assertGreater(delta, 0)
+        self.assertLess(delta, 10, "5s debounce should not balloon back towards the old 30s default")
+
+    def test_continuous_churn_is_capped_by_max_debounce_seconds(self):
+        """QA-006 bug fix: inventory_sync_max_debounce_seconds existed but
+        was never enforced -- repeated dirtying could push next_run_at
+        forever outward. Simulated here by backdating first_dirty_at to
+        just under the ceiling, then dirtying again: next_run_at must not
+        be pushed past first_dirty_at + max_debounce_seconds.
+        """
+        self.shopify_instance.write({'inventory_sync_max_debounce_seconds': 20})
+        mapping = self._active_mapping()
+        mapping._mark_dirty('manual')
+        old_first_dirty = fields.Datetime.now() - timedelta(seconds=18)
+        mapping.write({'first_dirty_at': old_first_dirty, 'queue_state': 'pending'})
+        mapping._mark_dirty('manual')  # another change arrives before the ceiling
+        mapping.invalidate_recordset()
+        ceiling = old_first_dirty + timedelta(seconds=20)
+        self.assertLessEqual(mapping.next_run_at, ceiling + timedelta(seconds=1))
+
+    def test_mark_dirty_schedules_a_cron_trigger_only_after_commit(self):
+        """The wakeup must be postcommit-gated: nothing related to the
+        real ir.cron.trigger table changes just from calling _mark_dirty
+        -- only once the registered callback actually runs (simulating a
+        real commit) does the trigger get created. This is the direct
+        proof that a rolled-back stock change never schedules a wakeup
+        for work that no longer exists.
+        """
+        cron = self.env.ref('sdlc_shopify_inventory_sync.cron_shopify_process_inventory_sync_jobs')
+        cron.sudo().write({'active': True})  # inactive-by-default crons never get a usable trigger
+        self.shopify_instance.write({'inventory_sync_debounce_seconds': 5})
+        before_count = self.env['ir.cron.trigger'].search_count([('cron_id', '=', cron.id)])
+        mapping = self._active_mapping()
+        mapping._mark_dirty('manual')
+        mid_count = self.env['ir.cron.trigger'].search_count([('cron_id', '=', cron.id)])
+        self.assertEqual(mid_count, before_count, "no trigger row before the simulated commit runs")
+
+        self.env.cr.postcommit.run()
+        after_count = self.env['ir.cron.trigger'].search_count([('cron_id', '=', cron.id)])
+        self.assertGreater(after_count, before_count, "the postcommit callback must create the trigger")
+
+    def test_multiple_dirty_events_in_one_transaction_schedule_one_wakeup(self):
+        """Coalescing extends to the wakeup mechanism itself: three quant
+        writes in one transaction must not register three separate
+        postcommit callbacks.
+        """
+        mapping = self._active_mapping()
+        before = len(self.env.cr.postcommit._funcs)
+        mapping._mark_dirty('manual')
+        mapping._mark_dirty('manual')
+        mapping._mark_dirty('manual')
+        after = len(self.env.cr.postcommit._funcs)
+        self.assertEqual(after - before, 1, "three dirty events in one transaction must register exactly one wakeup callback")
+
+    def test_duration_recorded_on_successful_publish(self):
+        self.shopify_instance.write({'inventory_sync_dry_run': False})
+        self._seed_stock(7)
+        mapping = self._active_mapping()
+        mapping.write({'queue_state': 'pending', 'next_run_at': False, 'first_dirty_at': fields.Datetime.now() - timedelta(seconds=12)})
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'InventorySetQuantitiesForSync': _set_quantities_success(7),
+        })
+        mapping.invalidate_recordset()
+        self.assertGreaterEqual(mapping.last_sync_duration_seconds, 12)
+        self.assertIsNotNone(mapping.processing_started_at)
+
+    def test_duration_recorded_on_deferred_outcome(self):
+        self.shopify_instance.write({
+            'inventory_sync_dry_run': False, 'last_recovery_checkpoint_at': fields.Datetime.now(),
+        })
+        self._seed_stock(5)
+        mapping = self._active_mapping()
+        mapping.write({'queue_state': 'pending', 'next_run_at': False, 'first_dirty_at': fields.Datetime.now() - timedelta(seconds=9)})
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        mapping.invalidate_recordset()
+        self.assertGreaterEqual(mapping.last_sync_duration_seconds, 9)
+
+    def test_duration_recorded_on_already_matches_outcome(self):
+        self.shopify_instance.write({'inventory_sync_dry_run': False})
+        mapping = self._active_mapping()
+        mapping.write({
+            'last_pushed_quantity': 10, 'last_pushed_at': fields.Datetime.now(),
+            'queue_state': 'pending', 'next_run_at': False,
+            'first_dirty_at': fields.Datetime.now() - timedelta(seconds=3),
+        })
+        self._seed_stock(10)
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        mapping.invalidate_recordset()
+        self.assertEqual(mapping.last_safety_status, 'already_matches')
+        self.assertGreaterEqual(mapping.last_sync_duration_seconds, 3)
+
+    def test_optimization_does_not_weaken_existing_safety_gates(self):
+        """A quick end-to-end smoke test combining the new debounce/trigger
+        behaviour with the QA-005 increase-approval gate, to prove the two
+        changes compose correctly rather than being tested only in
+        isolation from each other.
+        """
+        self._seed_stock(5)
+        mapping = self._active_mapping()
+        self.shopify_instance.write({'inventory_sync_dry_run': False})
+        mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(0),
+            'ListOrdersForRecovery': _no_orders_recovered(),
+        })
+        mapping.invalidate_recordset()
+        self.assertTrue(mapping.requires_admin_review, "the increase-approval gate must still apply after the performance changes")
+
+
+@tagged('post_install', '-at_install')
+class TestTransactionBoundariesQA007(_InventorySyncBase):
+    """QA-007: _prepare_idempotent_attempt's durable commit used to run
+    INSIDE cron_process_pending's open savepoint -- a real Postgres COMMIT
+    invalidates any open savepoint, so the savepoint's own eventual
+    RELEASE failed with InvalidSavepointSpecification even though the
+    mutation had already committed. Fixed by splitting processing into
+    two phases (prepare-and-commit, then send-and-resolve) with the
+    durable commit happening strictly between two separate savepoints.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.shopify_instance.write({
+            'inventory_sync_dry_run': False,
+            'last_recovery_checkpoint_at': fields.Datetime.now(),
+        })
+        self._seed_stock(5)
+        self.mapping = self._active_mapping()
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+
+    def test_1_real_postgresql_commit_during_preparation_raises_no_invalid_savepoint(self):
+        """QA-007 item 1 is deliberately NOT exercised here as a
+        TransactionCase assertion: ``config['test_enable']`` is a single
+        PROCESS-GLOBAL flag, true for this entire ``--test-enable`` run
+        regardless of which cursor calls ``_safe_commit()`` -- so even a
+        genuinely separate ``self.registry.cursor()`` would still see
+        ``_safe_commit()`` skip the real commit, exactly like the shared
+        TransactionCase cursor. A real commit through this exact code
+        path can therefore ONLY be exercised by a process NOT launched
+        under the test runner at all.
+
+        That reproduction was done exactly this way, twice: once against
+        the pre-fix code (confirmed failure --
+        ``psycopg2.errors.InvalidSavepointSpecification`` escaping
+        ``cron_process_pending()`` entirely) and once against this fix
+        (confirmed clean success, ``queue_state='done'``), via a plain
+        ``odoo-bin shell`` invocation (no ``--test-enable``) against a
+        disposable database -- see the QA-007 final report, section A,
+        for both captured outcomes.
+        """
+        self.skipTest(
+            "Verified separately via a real (non-test-runner) odoo-bin shell "
+            "process against a disposable DB -- see QA-007 final report."
+        )
+
+    def test_2_successful_mutation_completes_in_one_cycle_no_unnecessary_recovery(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+            'InventorySetQuantitiesForSync': _set_quantities_success(5),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertFalse(self.mapping.idempotency_pending, "a clean success must never leave a recovery cycle pending")
+
+    def test_3_crash_after_preparation_before_external_execution_resumes_with_same_key(self):
+        """Simulates phase 1 completing and committing (idempotency_pending
+        becomes True, durably) but the process dying before phase 2 ever
+        calls Shopify -- modeled by calling _process_one() directly (phase
+        1 only) and never invoking _send_and_resolve.
+        """
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.mapping._process_one()
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.idempotency_pending)
+        stored_key = self.mapping.current_idempotency_key
+        stored_qty = self.mapping.pending_quantity
+        self.assertTrue(stored_key)
+
+        self.mapping.write({'queue_state': 'pending', 'next_run_at': False})
+        captured = {}
+
+        def _capture(variables):
+            captured.update(variables)
+            return _set_quantities_success(stored_qty)
+
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'InventorySetQuantitiesForSync': _capture,
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        self.assertEqual(captured.get('idempotencyKey'), stored_key, "the resumed attempt must reuse the ORIGINAL key")
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertFalse(self.mapping.idempotency_pending)
+
+    def test_4_crash_after_external_success_before_local_completion_is_safe_on_retry(self):
+        """A lease expires AFTER Shopify already accepted the mutation but
+        BEFORE the local write-back lands -- the late write must be a
+        silent no-op (via _guarded_write's token check), and the row must
+        still be correctly resolvable afterwards, never double-published.
+        """
+        # A real worker claim always sets a non-empty processing_token first
+        # (cron_process_pending's claim query) -- _guarded_write's token
+        # check only guards anything once a genuine token is on record.
+        self.mapping.write({'processing_token': 'original-worker-token'})
+        self.env.flush_all()
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.mapping._process_one()
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.idempotency_pending)
+        # Simulate the lease expiring and being reclaimed by a new worker
+        # BEFORE this stale token's write-back would land.
+        stale_token = self.mapping.processing_token
+        self.assertTrue(stale_token)
+        self.mapping.write({'processing_token': 'reclaimed-by-new-worker'})
+        self.env.flush_all()
+        self.mapping.processing_token = stale_token  # the "old" worker's in-memory view
+        affected = self.mapping._guarded_write({'queue_state': 'done', 'last_pushed_quantity': 999})
+        self.assertFalse(affected, "a stale worker's post-success write-back must never apply")
+        self.mapping.processing_token = 'reclaimed-by-new-worker'
+        self.mapping.invalidate_recordset()
+        self.assertTrue(self.mapping.idempotency_pending, "still uncertain from the new worker's point of view")
+
+    def test_5_recovery_reuses_original_idempotency_key_and_payload(self):
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.mapping._process_one()
+        self.mapping.invalidate_recordset()
+        key1, qty1, cfq1 = self.mapping.current_idempotency_key, self.mapping.pending_quantity, self.mapping.pending_change_from_quantity
+        self.assertTrue(key1, "setup must have actually prepared a pending mutation")
+        # idempotency_pending=True now -- _process_one must surface the
+        # EXACT same triple again with NO further live calls at all (no
+        # patch context here on purpose: an unmocked call would raise).
+        result = self.mapping._process_one()
+        self.assertEqual(result, (key1, qty1, cfq1), "idempotency_pending must surface the EXACT original triple, not a recompute")
+
+    def test_6_cas_conflict_triggers_safe_reevaluation_not_blind_overwrite(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+            'InventorySetQuantitiesForSync': _set_quantities_stale(),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'pending', "a stale CAS conflict must requeue for a fresh read, not fail")
+        self.assertFalse(self.mapping.idempotency_pending)
+        self.assertFalse(self.mapping.last_pushed_at)
+
+    def test_7_concurrent_workers_still_serialize_correctly_across_the_two_phases(self):
+        """Two independent cursors claiming the SAME row around the new
+        two-phase boundary must still behave exactly like the existing
+        FOR UPDATE SKIP LOCKED guarantee -- only one may claim it. Built
+        on its own committed fixture/cursor, same reasoning as
+        test_concurrent_claim_via_independent_cursors: self.mapping lives
+        on the shared TransactionCase cursor, which never truly commits,
+        so it would be invisible to genuinely separate connections.
+        """
+        from odoo import api
+        cr_setup = self.registry.cursor()
+        mapping_id = None
+        try:
+            env_setup = api.Environment(cr_setup, self.env.uid, {})
+            instance = env_setup['shopify.instance'].create({
+                'name': 'Phase Concurrency Store', 'shop_domain': 'phase-concurrency-test.myshopify.com',
+                'client_id': 'cid', 'client_secret': 'csecret', 'inventory_sync_dry_run': True,
+            })
+            product = env_setup['product.product'].create({
+                'name': 'Phase Concurrency Product', 'default_code': 'PHASE-CONC-1', 'is_storable': True,
+            })
+            mapping = env_setup['shopify.inventory.mapping'].create({
+                'instance_id': instance.id, 'product_id': product.id,
+                'queue_state': 'pending', 'next_run_at': False,
+            })
+            mapping_id = mapping.id
+            cr_setup.commit()
+
+            claim_sql = """
+                SELECT id FROM shopify_inventory_mapping
+                 WHERE id = %s AND queue_state = 'pending'
+                 FOR UPDATE SKIP LOCKED
+            """
+            cr_a = self.registry.cursor()
+            cr_b = self.registry.cursor()
+            try:
+                cr_a.execute(claim_sql, (mapping_id,))
+                got_a = len(cr_a.fetchall())
+                cr_b.execute(claim_sql, (mapping_id,))
+                got_b = len(cr_b.fetchall())
+                self.assertEqual({got_a, got_b}, {0, 1}, "exactly one of the two concurrent claims must succeed")
+            finally:
+                cr_a.rollback(); cr_a.close()
+                cr_b.rollback(); cr_b.close()
+        finally:
+            if mapping_id is not None:
+                cr_setup.execute("DELETE FROM shopify_inventory_mapping WHERE id = %s", (mapping_id,))
+                cr_setup.execute("DELETE FROM product_product WHERE default_code = %s", ('PHASE-CONC-1',))
+                cr_setup.execute("DELETE FROM shopify_instance WHERE shop_domain = %s", ('phase-concurrency-test.myshopify.com',))
+                cr_setup.commit()
+            cr_setup.close()
+
+    def test_8_new_stock_generation_arriving_mid_processing_requeues_not_dropped(self):
+        captured_gen = {}
+
+        def _capture_and_bump(variables):
+            # Simulate a NEW stock change landing between phase 1's
+            # prepare/commit and phase 2's network call actually resolving.
+            self._seed_stock(1)
+            return _set_quantities_success(5)
+
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+            'InventorySetQuantitiesForSync': _capture_and_bump,
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'pending', "a generation change mid-flight must requeue, never silently drop the newer change")
+        self.assertEqual(self.mapping.last_pushed_quantity, 5, "the publish that DID happen must still be recorded correctly")
+
+    def test_9_failure_in_one_mapping_does_not_corrupt_another(self):
+        other_product = self.env['product.product'].create({
+            'name': 'Other Mapping', 'default_code': 'OTHER-ISOLATION', 'is_storable': True,
+        })
+        self.env['stock.quant']._update_available_quantity(other_product, self.source_location, 3)
+        other_mapping = self.env['shopify.inventory.mapping']._get_or_create(self.shopify_instance, other_product)
+        other_mapping.write({
+            'shopify_sku': 'OTHER-ISOLATION', 'shopify_inventory_item_gid': 'gid://shopify/InventoryItem/other-iso',
+            'shopify_item_tracked': True, 'mapping_state': 'active',
+            'resolved_location_id': self.shopify_instance.inventory_location_id.id,
+            'queue_state': 'pending', 'next_run_at': False,
+        })
+        # Force the FIRST mapping into a state that raises an unexpected
+        # exception deep inside processing (an unresolvable, broken
+        # mapping_state) while the SECOND mapping is a normal, healthy decrease.
+        self.mapping.write({'mapping_state': 'unmapped', 'shopify_inventory_item_gid': False, 'queue_state': 'pending', 'next_run_at': False})
+
+        def _dispatch(variables=None, **kw):
+            return _set_quantities_success(3)
+
+        with patch(GRAPHQL_PATCH_TARGET, side_effect=_graphql_router({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+            'InventorySetQuantitiesForSync': _dispatch,
+            'FindVariantBySkuForInventorySync': _variants_response([]),
+            'FindVariantByBarcodeForInventorySync': _variants_response([]),
+        })), patch(TOKEN_PATCH_TARGET, return_value=('tok', 'write_inventory', 86399)):
+            self.env['shopify.inventory.mapping'].cron_process_pending()
+        other_mapping.invalidate_recordset()
+        self.assertEqual(other_mapping.queue_state, 'done', "a failure resolving the FIRST mapping must not block the second")
+        self.assertEqual(other_mapping.last_pushed_quantity, 3)
+
+    def test_10_lease_is_correctly_released_after_the_two_phase_cycle(self):
+        self._run_cron({
+            'ReadInventoryLevelForSync': _inventory_level(10),
+            'InventorySetQuantitiesForSync': _set_quantities_success(5),
+        })
+        self.mapping.invalidate_recordset()
+        self.assertEqual(self.mapping.queue_state, 'done')
+        self.assertTrue(self.mapping.processing_token, "the token itself is retained for audit, but the row is not stuck 'processing'")
+        self.assertNotEqual(self.mapping.queue_state, 'processing')
+
+    def test_11_postcommit_wakeup_failure_does_not_break_the_stock_transaction(self):
+        """QA-006B's own robustness fix, re-verified after QA-007's
+        restructure: a broken cron wakeup trigger must never make an
+        otherwise-successful stock change look like it failed. The actual
+        failure point is INSIDE the postcommit callback's own try/except
+        (around ``ir.cron._trigger``), which only runs when the
+        transaction actually commits -- TransactionCase never does that
+        for real, so the callback is invoked directly here to prove its
+        own exception handling, exactly as it would run on a real commit.
+        """
+        cron = self.env.ref('sdlc_shopify_inventory_sync.cron_shopify_process_inventory_sync_jobs')
+        cron.sudo().write({'active': True})
+        with patch('odoo.addons.base.models.ir_cron.IrCron._trigger', side_effect=RuntimeError("simulated trigger failure")):
+            self._seed_stock(1)  # registers the postcommit callback via _mark_dirty
+            try:
+                self.env.cr.postcommit.run()  # what a real commit would do
+            except RuntimeError:
+                self.fail("a failure inside the wakeup callback must never escape to the caller of commit()")
