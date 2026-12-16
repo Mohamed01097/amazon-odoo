@@ -6,15 +6,15 @@ access_bosta_instance_stock_user,bosta.instance stock user,model_bosta_instance,
 access_bosta_shipment_job_user,bosta.shipment.job user,model_bosta_shipment_job,sdlc_bosta_connector.group_bosta_user,1,0,0,0
 access_bosta_shipment_job_manager,bosta.shipment.job manager,model_bosta_shipment_job,sdlc_bosta_connector.group_bosta_manager,1,1,1,0
 access_bosta_shipment_job_technical,bosta.shipment.job technical,model_bosta_shipment_job,sdlc_bosta_connector.group_bosta_technical_admin,1,1,1,1
-access_bosta_shipment_job_stock_user,bosta.shipment.job stock user,model_bosta_shipment_job,stock.group_stock_user,1,1,1,0
+access_bosta_shipment_job_stock_user,bosta.shipment.job stock user,model_bosta_shipment_job,stock.group_stock_user,1,0,0,0
 access_bosta_sync_log_user,bosta.sync.log user,model_bosta_sync_log,sdlc_bosta_connector.group_bosta_user,1,0,0,0
 access_bosta_sync_log_manager,bosta.sync.log manager,model_bosta_sync_log,sdlc_bosta_connector.group_bosta_manager,1,1,1,0
 access_bosta_sync_log_technical,bosta.sync.log technical,model_bosta_sync_log,sdlc_bosta_connector.group_bosta_technical_admin,1,1,1,1
-access_bosta_sync_log_stock_user,bosta.sync.log stock user,model_bosta_sync_log,stock.group_stock_user,1,1,1,0
+access_bosta_sync_log_stock_user,bosta.sync.log stock user,model_bosta_sync_log,stock.group_stock_user,1,0,0,0
 access_bosta_tracking_event_job_user,bosta.tracking.event.job user,model_bosta_tracking_event_job,sdlc_bosta_connector.group_bosta_user,1,0,0,0
 access_bosta_tracking_event_job_manager,bosta.tracking.event.job manager,model_bosta_tracking_event_job,sdlc_bosta_connector.group_bosta_manager,1,1,1,0
 access_bosta_tracking_event_job_technical,bosta.tracking.event.job technical,model_bosta_tracking_event_job,sdlc_bosta_connector.group_bosta_technical_admin,1,1,1,1
-access_bosta_tracking_event_job_stock_user,bosta.tracking.event.job stock user,model_bosta_tracking_event_job,stock.group_stock_user,1,1,1,0
+access_bosta_tracking_event_job_stock_user,bosta.tracking.event.job stock user,model_bosta_tracking_event_job,stock.group_stock_user,1,0,0,0
 access_bosta_city_user,bosta.city user,model_bosta_city,sdlc_bosta_connector.group_bosta_user,1,0,0,0
 access_bosta_city_manager,bosta.city manager,model_bosta_city,sdlc_bosta_connector.group_bosta_manager,1,1,1,1
 access_bosta_city_stock_user,bosta.city stock user,model_bosta_city,stock.group_stock_user,1,0,0,0

@@ -9,6 +9,23 @@ __pycache__/
 # IDE
 .idea/
 
+# PROD-003B: sensitive local artifacts that must never be committed.
+# Confirmed via `git ls-files` that nothing tracked today matches these
+# patterns, so this is purely additive -- no legitimate tracked file is
+# excluded.
+*.pem
+*.key
+id_rsa*
+*.p12
+*.pfx
+.env
+.env.*
+*.dump
+*.sql
+*.sql.gz
+**/backups/**
+*filestore*.tar.gz
+
 # Documentation
 /docs/
 /claude handofff/

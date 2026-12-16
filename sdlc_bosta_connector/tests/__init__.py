@@ -7,3 +7,4 @@ from . import test_bosta_webhook_controller
 from . import test_bosta_address
 from . import test_bosta_sync_log_cleanup
 from . import test_bosta_multicompany
+from . import test_bosta_security_prod003

@@ -19,6 +19,7 @@ import logging
 from datetime import timedelta
 
 from odoo import _, api, fields, models
+from odoo.exceptions import AccessError
 
 from .shopify_api import sanitize_for_log
 
@@ -937,7 +938,26 @@ class ShopifyOrderImportJob(models.Model):
             self.sync_log_id.log_fail(error_message, error_category='payload')
 
     def action_retry(self):
-        """Re-queue a failed job for one more attempt."""
+        """Re-queue a failed job for one more attempt.
+
+        PROD-003: the model's own ACL deliberately denies write to
+        ``group_shopify_user`` (only manager/technical-admin may mutate job
+        state) -- this check must run before the ``sudo()`` below, or that
+        intent is defeated: sudo() bypasses the ACL entirely, and the button
+        carries no ``groups=`` restriction of its own, so without this check
+        any user able to see a failed job (company-scoped, not manager-
+        scoped) could force it back to 'draft' via the button or a direct
+        RPC call despite having no write permission on the model.
+        """
+        if not (
+            self.env.su
+            or self.env.user.has_group('sdlc_shopify_connector.group_shopify_manager')
+            or self.env.user.has_group('base.group_system')
+        ):
+            raise AccessError(_(
+                "Only a Shopify Connector Manager or Technical Administrator "
+                "can retry an order-import job."
+            ))
         for job in self:
             if job.state != 'failed':
                 continue

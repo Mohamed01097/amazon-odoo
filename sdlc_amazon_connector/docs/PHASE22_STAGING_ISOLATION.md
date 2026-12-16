@@ -4,6 +4,18 @@
 **Module version:** 19.0.11.2.0
 **Git HEAD:** 79b2e3a
 
+> **PROD-003B security note (2026-12-16):** this document previously contained
+> plaintext PostgreSQL passwords for the `odoo17` and `odoo_stg` roles in the
+> command examples below. They have been replaced with
+> `<REDACTED-PROD003B-see-rotation-plan>`. **Removing them from this file does
+> not undo their exposure** — they were present in this file (and in git
+> history, across every commit that touched this file before this edit) in
+> plaintext. Treat both as compromised; see the PROD-003B credential rotation
+> plan for the required revocation/rotation action. Git history itself was
+> intentionally not rewritten (per standing project policy) — the exposure in
+> prior commits remains and is the actual reason rotation, not just this
+> edit, is required.
+
 ---
 
 ## Objective
@@ -104,28 +116,28 @@ A separate PostgreSQL 14 instance running in Docker with:
 
 ### Test 1 — Shared server CANNOT authenticate to Docker PG
 ```
-$ PGPASSWORD=odoo17 psql -h 127.0.0.1 -p 5434 -U odoo17 -d amazon_phase19_fresh
+$ PGPASSWORD=<REDACTED-PROD003B-see-rotation-plan> psql -h 127.0.0.1 -p 5434 -U odoo17 -d amazon_phase19_fresh
 FATAL: password authentication failed for user "odoo17"
 ```
 **PASS** — The `odoo17` role does not exist in the Docker PG instance.
 
 ### Test 2 — Shared server CANNOT authenticate to Docker PG (postgres db)
 ```
-$ PGPASSWORD=odoo17 psql -h 127.0.0.1 -p 5434 -U odoo17 -d postgres
+$ PGPASSWORD=<REDACTED-PROD003B-see-rotation-plan> psql -h 127.0.0.1 -p 5434 -U odoo17 -d postgres
 FATAL: password authentication failed for user "odoo17"
 ```
 **PASS**
 
 ### Test 3 — Staging role CANNOT authenticate to main cluster (production)
 ```
-$ PGPASSWORD=odoo_stg_2026 psql -h /var/run/postgresql -p 5432 -U odoo_stg -d amazon24sep
+$ PGPASSWORD=<REDACTED-PROD003B-see-rotation-plan> psql -h /var/run/postgresql -p 5432 -U odoo_stg -d amazon24sep
 FATAL: password authentication failed for user "odoo_stg"
 ```
 **PASS** — `odoo_stg` does not exist in the main cluster's `pg_hba.conf` auth.
 
 ### Test 4 — Staging role CANNOT authenticate to main cluster (original staging)
 ```
-$ PGPASSWORD=odoo_stg_2026 psql -h /var/run/postgresql -p 5432 -U odoo_stg -d amazon_phase19_fresh
+$ PGPASSWORD=<REDACTED-PROD003B-see-rotation-plan> psql -h /var/run/postgresql -p 5432 -U odoo_stg -d amazon_phase19_fresh
 FATAL: password authentication failed for user "odoo_stg"
 ```
 **PASS**
@@ -221,7 +233,7 @@ docker logs amazon-staging-pg --tail 20
 
 ### Connect to staging database
 ```bash
-PGPASSWORD=odoo_stg_2026 psql -h 127.0.0.1 -p 5434 -U odoo_stg -d amazon_phase19_fresh
+PGPASSWORD=<REDACTED-PROD003B-see-rotation-plan> psql -h 127.0.0.1 -p 5434 -U odoo_stg -d amazon_phase19_fresh
 ```
 
 ### Run tests

@@ -23,17 +23,23 @@ class BostaInstance(models.Model):
     # Credentials. The exact authentication scheme is not yet verified against
     # Bosta's API documentation, so both a key and a token field are provided
     # and either may be the one actually used.
+    # PROD-003B: field-level restricted, mirroring shopify.instance.access_token
+    # and the PROD-003 fix on amazon.instance -- model ACL alone only gates
+    # whole-record read/write, not which fields a reader can see, and every
+    # actual usage site (_get_api_key, _get_webhook_headers, the webhook
+    # controller's _authenticate) already reads through self.sudo() /
+    # request.env[...].sudo(), so this is unaffected by the restriction.
     api_key = fields.Char(
-        'API Key',
+        'API Key', groups='base.group_system',
         help="Bosta API credential used to authenticate outbound calls.",
     )
     api_token = fields.Char(
-        'API Token',
+        'API Token', groups='base.group_system',
         help="Bosta bearer token, if the account authenticates with a token "
              "rather than a static API key.",
     )
     webhook_secret = fields.Char(
-        'Webhook Secret',
+        'Webhook Secret', groups='base.group_system',
         help="Shared secret used to verify inbound Bosta tracking webhooks. "
              "Consumed by a later phase.",
     )

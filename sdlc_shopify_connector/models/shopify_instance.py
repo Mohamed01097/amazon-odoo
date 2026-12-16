@@ -68,15 +68,19 @@ class ShopifyInstance(models.Model):
              "break order import silently.",
     )
     client_id = fields.Char(
-        'Client ID',
-        help="Client ID of the Shopify app (Client Credentials Grant).",
+        'Client ID', groups='base.group_system',
+        help="Client ID of the Shopify app (Client Credentials Grant). "
+             "PROD-003: field-level restricted like access_token below -- "
+             "model ACL alone only gates whole-record read/write, not which "
+             "fields a reader can see.",
     )
     client_secret = fields.Char(
-        'Client Secret',
+        'Client Secret', groups='base.group_system',
         help="Client secret of the Shopify app. Used both to obtain an "
              "access token via the Client Credentials Grant and to verify "
              "the HMAC signature of inbound webhooks -- Shopify uses the "
-             "same app client secret for both purposes.",
+             "same app client secret for both purposes. PROD-003: "
+             "field-level restricted for the same reason as access_token.",
     )
 
     access_token = fields.Char(

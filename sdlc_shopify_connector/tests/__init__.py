@@ -6,3 +6,4 @@ from . import test_shopify_missed_order_recovery
 from . import test_shopify_product_matching
 from . import test_shopify_bosta_integration
 from . import test_shopify_order_import_qa012
+from . import test_shopify_security_prod003

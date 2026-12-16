@@ -157,11 +157,17 @@ class AmazonInstance(models.Model):
     name = fields.Char(required=True)
     seller_id = fields.Char('Seller ID')
     marketplace_id = fields.Char('Marketplace ID')
-    refresh_token = fields.Text('Refresh Token')
-    client_id = fields.Char('Client ID')
-    client_secret = fields.Char('Client Secret')
-    aws_access_key = fields.Char('AWS Access Key')
-    aws_secret_key = fields.Char('AWS Secret Key')
+    # PROD-003: field-level restricted. Model ACL (ir.model.access.csv)
+    # gives group_amazon_user perm_read=1 on the whole record -- without a
+    # groups= kwarg here, that user could read() these values directly
+    # (ORM/RPC), independent of the fact that every actual LWA/SP-API call
+    # site already receives a pre-sudo'd instance and so is unaffected by
+    # this restriction.
+    refresh_token = fields.Text('Refresh Token', groups='base.group_system')
+    client_id = fields.Char('Client ID', groups='base.group_system')
+    client_secret = fields.Char('Client Secret', groups='base.group_system')
+    aws_access_key = fields.Char('AWS Access Key', groups='base.group_system')
+    aws_secret_key = fields.Char('AWS Secret Key', groups='base.group_system')
     region = fields.Selection([
         ('eu', 'Europe'),
         ('na', 'North America'),
