@@ -53,6 +53,7 @@ _logger = logging.getLogger(__name__)
 PAYMENT_STATUS_QUERY = """
     query GetOrderPaymentDetailsForBostaCOD($id: ID!) {
         order(id: $id) {
+            cancelledAt
             currentTotalPriceSet { shopMoney { amount currencyCode } }
             totalOutstandingSet { shopMoney { amount currencyCode } }
             transactions(first: 25) {
@@ -163,6 +164,23 @@ class BostaShipmentJob(models.Model):
             ) from exc
 
         shopify_order = (data or {}).get('order') or {}
+
+        # QA-012B: checked first, before any amount/transaction logic. A
+        # cancelled order's totalOutstandingSet is typically zeroed by
+        # Shopify itself, which would otherwise satisfy the plain
+        # "outstanding <= 0: nothing to collect" branch below and let a real
+        # courier dispatch go out for an order nobody wants delivered. This
+        # is a dispatch-time safety gate only -- it never touches the Odoo
+        # sale order itself (no auto-cancellation, no ongoing cancellation
+        # sync; see QA-011/QA-012).
+        if shopify_order.get('cancelledAt'):
+            raise BostaError(
+                f"Shopify order {order.name} was cancelled on Shopify "
+                f"(cancelledAt={shopify_order['cancelledAt']}); it must not "
+                f"be dispatched to Bosta.",
+                retryable=False,
+            )
+
         current_total_money = (shopify_order.get('currentTotalPriceSet') or {}).get('shopMoney') or {}
         outstanding_money = (shopify_order.get('totalOutstandingSet') or {}).get('shopMoney') or {}
         transactions = shopify_order.get('transactions') or []

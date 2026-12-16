@@ -266,6 +266,27 @@ class ShopifyOrderImportJob(models.Model):
             return
 
         data = self._fetch_order_data()
+
+        # QA-012: the authoritative fetch above already carries Shopify's own
+        # cancellation flag. An order cancelled before this, its first-ever
+        # import attempt, must never become a confirmed sale.order -- no
+        # delivery, no stock reservation, no invoice/payment path should ever
+        # open for it. This check must run before any line is built or any
+        # order is created, for every path that reaches _process_job(): a
+        # live webhook, a missed-order recovery sweep, a manual retry, or a
+        # delayed cron run -- there is only this one creation choke point, so
+        # placing the check here covers all of them by construction.
+        if data.get('cancelled_at'):
+            self._mark_ignored_cancelled(data)
+            log.log_success(_(
+                "Shopify order %(name)s was already cancelled "
+                "(cancelled_at=%(cancelled_at)s) before import; no sale "
+                "order was created.",
+                name=data.get('order_name') or self.shopify_order_id,
+                cancelled_at=data['cancelled_at'],
+            ))
+            return
+
         order = self._create_sale_order(data)
         self._write_status_fields(order, data)
         self.sudo().write({
@@ -275,6 +296,41 @@ class ShopifyOrderImportJob(models.Model):
             'last_error_message': False,
         })
         log.log_success(_("Created sale order %s.", order.name))
+
+    def _mark_ignored_cancelled(self, data):
+        """Terminal, non-retried outcome for a Shopify order that was already
+        cancelled before this, its first-ever import attempt (QA-012).
+
+        No sale order, delivery, stock reservation, invoice, or payment is
+        ever created for it. Setting a terminal ``state`` (not ``draft``)
+        means the cron claim loop's ``WHERE state = 'draft'`` can never pick
+        this job up again, so it is not retried indefinitely; a later
+        duplicate webhook or recovery sweep for the same order id finds this
+        same job row via ``_queue_job``'s existing dedupe check and is a
+        no-op, so the cancelled order can never be queued a second time
+        either. The Shopify order id/gid and (for a webhook-sourced job) the
+        raw webhook payload remain on this row, already stored before this
+        method ever runs -- the full audit trail for a cancelled order is
+        this one row.
+
+        Residual race, by design not closed here: Shopify could cancel the
+        order *after* this authoritative fetch but before this write
+        commits. Ongoing cancellation sync for an order already past this
+        point is explicitly out of scope (QA-011/QA-012).
+        """
+        self.ensure_one()
+        self.sudo().write({
+            'state': 'ignored',
+            'next_run_at': False,
+            'last_error_message': _(
+                "Shopify order %(name)s was already cancelled on Shopify "
+                "(cancelled_at=%(cancelled_at)s) before this import job's "
+                "authoritative fetch; no sale order, delivery, or stock "
+                "reservation was created for it.",
+                name=data.get('order_name') or self.shopify_order_id,
+                cancelled_at=data.get('cancelled_at'),
+            ),
+        })
 
     def _find_sale_order(self):
         self.ensure_one()

@@ -1,1 +1,2 @@
 from . import test_shopify_bosta_cod_safety
+from . import test_shopify_bosta_financial_safety_qa012b

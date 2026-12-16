@@ -7,7 +7,7 @@
                 <header>
                     <button name="action_retry" type="object" string="Retry"
                             class="btn-primary" invisible="state != 'failed'"/>
-                    <field name="state" widget="statusbar" statusbar_visible="draft,done"/>
+                    <field name="state" widget="statusbar" statusbar_visible="draft,done,ignored"/>
                 </header>
                 <sheet>
                     <group>
@@ -49,7 +49,8 @@
                 <field name="retry_count"/>
                 <field name="state"
                        decoration-danger="state == 'failed'"
-                       decoration-success="state == 'done'"/>
+                       decoration-success="state == 'done'"
+                       decoration-muted="state == 'ignored'"/>
             </list>
         </field>
     </record>
@@ -64,6 +65,7 @@
                 <filter name="queued" string="Queued" domain="[('state', '=', 'draft')]"/>
                 <filter name="failed" string="Failed" domain="[('state', '=', 'failed')]"/>
                 <filter name="done" string="Done" domain="[('state', '=', 'done')]"/>
+                <filter name="ignored_cancelled" string="Cancelled Before Import" domain="[('state', '=', 'ignored')]"/>
                 <group>
                     <filter name="group_state" string="Status" domain="[]" context="{'group_by': 'state'}"/>
                     <filter name="group_instance" string="Connection" domain="[]" context="{'group_by': 'instance_id'}"/>
