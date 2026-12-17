@@ -393,25 +393,42 @@ class ShopifyOrderImportJob(models.Model):
     def _resolve_ownership(self, instance, data):
         """Decide whether this connection may import this order.
 
-        Returns ``(outcome, detail)``:
+        Precedence, checked in this exact order (correction: explicit
+        exclusions were previously only consulted for a pre-cutover
+        order, which let a post-cutover timestamp silently override a
+        deliberate exclusion decision -- an explicit "this order belongs
+        to another database" record must never be overridden by a
+        timestamp, in either direction):
 
-        - ``('allowed', None)``: no boundary configured on this
-          connection (the default), or the order's authoritative
-          creation time is on or after ``production_cutover_at`` --
-          process normally. This is the *only* outcome for every
-          instance that never sets the field, so existing behavior for
-          unrestricted instances is completely unchanged.
-        - ``('excluded', reason)``: the order predates the boundary and
-          is recorded under ``shopify.order.ownership.exclusion`` as
-          owned by another database.
-        - ``('needs_review', detail)``: the order predates the boundary
-          and has no recorded owner -- never silently imported, never
-          silently discarded.
-        - ``('fail_closed', detail)``: a boundary is configured but
-          Shopify's authoritative ``createdAt`` could not be parsed --
-          never guessed.
+        1. ``('excluded', reason)``: the order id is recorded under
+           ``shopify.order.ownership.exclusion`` for this connection --
+           checked FIRST, unconditionally, regardless of any cutover
+           timestamp and even when ``production_cutover_at`` is unset
+           entirely. An explicit exclusion is never removed or
+           disregarded automatically.
+        2. ``('allowed', None)``: not excluded, and no boundary is
+           configured on this connection (the default) -- this is the
+           *only* outcome for every instance that never sets
+           ``production_cutover_at``, so existing behavior for
+           unrestricted instances is completely unchanged.
+        3. ``('fail_closed', detail)``: not excluded, a boundary IS
+           configured, and Shopify's authoritative ``createdAt`` could
+           not be parsed -- never guessed.
+        4. ``('needs_review', detail)``: not excluded, a boundary is
+           configured, and the order's authoritative creation time is
+           strictly before it.
+        5. ``('allowed', None)``: not excluded, a boundary is
+           configured, and the order's creation time is on or after it
+           (inclusive) -- this connection's own production order.
         """
         self.ensure_one()
+        exclusion = self.env['shopify.order.ownership.exclusion'].sudo().search([
+            ('instance_id', '=', instance.id),
+            ('shopify_order_id', '=', self.shopify_order_id),
+        ], limit=1)
+        if exclusion:
+            return ('excluded', exclusion.reason)
+
         cutover_at = instance.sudo().production_cutover_at
         if not cutover_at:
             return ('allowed', None)
@@ -431,13 +448,6 @@ class ShopifyOrderImportJob(models.Model):
         # own production order.
         if created_at_utc >= cutover_at:
             return ('allowed', None)
-
-        exclusion = self.env['shopify.order.ownership.exclusion'].sudo().search([
-            ('instance_id', '=', instance.id),
-            ('shopify_order_id', '=', self.shopify_order_id),
-        ], limit=1)
-        if exclusion:
-            return ('excluded', exclusion.reason)
 
         return ('needs_review', _(
             "Order %(name)s was created %(created)s UTC, before this "

@@ -196,26 +196,28 @@ class ShopifyInstance(models.Model):
     # ``shopify.order.import.job._resolve_ownership``), preserving every
     # existing instance's current behavior exactly.
     #
-    # Boundary is INCLUSIVE on this timestamp: an order whose Shopify
-    # ``createdAt`` is >= this value is treated as this connection's own
-    # production order and processed normally. An order created strictly
-    # before this value is pre-cutover and is never auto-imported here --
-    # it is either a recorded historical exclusion (see
-    # ``shopify.order.ownership.exclusion``) or held for manual review.
-    # Always stored and compared in UTC, matching every other Datetime
-    # field on this model (Odoo's own convention).
+    # Precedence (corrected): an explicit record under
+    # ``shopify.order.ownership.exclusion`` is checked FIRST and always
+    # wins, regardless of this timestamp -- including when this field is
+    # left unset entirely. Only once an order id is confirmed NOT
+    # excluded does this boundary apply: INCLUSIVE on this timestamp, an
+    # order whose Shopify ``createdAt`` is >= this value is this
+    # connection's own production order and is processed normally;
+    # strictly before it, with no exclusion recorded, it is held
+    # unimported for manual review rather than silently skipped or
+    # silently imported. Always stored and compared in UTC, matching
+    # every other Datetime field on this model (Odoo's own convention).
     production_cutover_at = fields.Datetime(
         'Production Cutover (UTC)', groups='sdlc_shopify_connector.group_shopify_manager',
         copy=False,
         help="Leave empty for an instance with no cross-database ownership "
              "boundary (the default -- existing behavior is unchanged). "
-             "Once set, only orders whose Shopify creation time is on or "
-             "after this UTC timestamp are imported automatically by this "
-             "connection; anything created strictly before it is treated "
-             "as pre-cutover and is only imported if explicitly recorded "
-             "as this connection's own order under Order Ownership "
-             "Exclusions -- otherwise it is held, unimported, for manual "
-             "review rather than silently skipped or silently imported.",
+             "An order id explicitly recorded under Order Ownership "
+             "Exclusions is always excluded, with or without this field "
+             "set. Otherwise, once this is set, an order created on or "
+             "after this UTC timestamp is imported normally; one created "
+             "strictly before it, with no exclusion recorded, is held "
+             "unimported for manual review.",
     )
 
     # ------------------------------------------------------------------

@@ -149,12 +149,61 @@ class TestHistoricalExclusion(_OwnershipBase):
         self.assertIn('another database', job.last_error_message)
         self.assertFalse(job.sale_order_id)
 
-    def test_05b_post_cutover_timestamp_overrides_a_stale_exclusion_record(self):
-        """A post-cutover order must always import normally, even if an
-        exclusion row exists for its id by mistake -- the authoritative
-        timestamp is the first and decisive signal; the exclusion table is
-        only ever consulted for a pre-cutover order."""
+    def test_05b_exclusion_wins_before_cutover(self):
         self._exclude(7006)
+        job = self._create_job(7006)
+        self._run_cron(self._payload(7006, created_at='2026-12-01T00:00:00Z'))
+        job.invalidate_recordset()
+        self.assertEqual(job.state, 'ignored')
+        self.assertFalse(job.sale_order_id)
+
+    def test_05c_exclusion_wins_exactly_at_cutover(self):
+        self._exclude(7006)
+        job = self._create_job(7006)
+        self._run_cron(self._payload(7006, created_at='2026-12-16T10:00:00Z'))
+        job.invalidate_recordset()
+        self.assertEqual(job.state, 'ignored')
+        self.assertFalse(job.sale_order_id)
+
+    def test_05d_exclusion_wins_after_cutover(self):
+        """Corrected precedence: an explicit exclusion record always
+        wins, regardless of the order's authoritative timestamp -- a
+        post-cutover order explicitly recorded as owned elsewhere must
+        still never be imported here. (Previously, a post-cutover
+        timestamp incorrectly overrode the exclusion; fixed.)"""
+        self._exclude(7006)
+        job = self._create_job(7006)
+        self._run_cron(self._payload(7006, created_at='2026-12-20T00:00:00Z'))
+        job.invalidate_recordset()
+        self.assertEqual(job.state, 'ignored')
+        self.assertIn('another database', job.last_error_message)
+        self.assertFalse(job.sale_order_id)
+
+    def test_05e_exclusion_wins_with_no_cutover_configured(self):
+        """An exclusion must remain effective even on an instance with no
+        production_cutover_at set at all."""
+        unrestricted = self.env['shopify.instance'].create({
+            'name': 'PROD-005B Exclusion-Only Store',
+            'shop_domain': 'prod005b-exclusion-only.myshopify.com',
+            'client_id': 'cid4', 'client_secret': 'csecret4',
+            'order_import_enabled': True,
+            'default_warehouse_id': self.warehouse.id,
+        })
+        self.assertFalse(unrestricted.production_cutover_at)
+        self.env['shopify.order.ownership.exclusion'].sudo().create({
+            'instance_id': unrestricted.id, 'shopify_order_id': '70060',
+            'reason': 'Owned by another database; no cutover boundary needed.',
+        })
+        job = self._create_job(70060, instance=unrestricted)
+        self._run_cron(self._payload(70060, created_at='2026-12-20T00:00:00Z'))
+        job.invalidate_recordset()
+        self.assertEqual(job.state, 'ignored')
+        self.assertFalse(job.sale_order_id)
+
+    def test_05f_valid_non_excluded_post_cutover_order_still_imports(self):
+        """A genuinely new, non-excluded, post-cutover order must still
+        import normally -- the exclusion check must not become an
+        overly-broad gate."""
         job = self._create_job(7006)
         self._run_cron(self._payload(7006, created_at='2026-12-20T00:00:00Z'))
         job.invalidate_recordset()
@@ -320,14 +369,10 @@ class TestRollbackSymmetry(_OwnershipBase):
     after a rollback -- no new code, just the same configuration applied
     in the opposite direction.
 
-    The realistic rollback shape: the source's own ``production_cutover_at``
-    is (re)set to the rollback moment -- "orders created before this point
-    need an exclusion-table decision, because the target may already own
-    them" -- and the specific duplicated order ids are recorded as
-    exclusions on the SOURCE. A target-side-only safeguard is not
-    sufficient for rollback (see ``test_15b_without_a_source_side_boundary``);
-    the source needs its own boundary for its own exclusion records to
-    ever be consulted at all.
+    Corrected precedence simplifies this: since an exclusion wins
+    unconditionally, the source instance needs NO ``production_cutover_at``
+    at all for rollback protection -- recording the duplicated order ids
+    as exclusions on the source is sufficient by itself.
     """
 
     @classmethod
@@ -340,10 +385,8 @@ class TestRollbackSymmetry(_OwnershipBase):
             'client_secret': 'csecret2',
             'order_import_enabled': True,
             'default_warehouse_id': cls.warehouse.id,
-            # The rollback moment: orders created before this, on the
-            # source, must be checked against its own exclusion table
-            # rather than assumed to be genuinely its own again.
-            'production_cutover_at': '2026-12-19 00:00:00',
+            # Deliberately NO production_cutover_at -- the exclusion
+            # below must still protect this instance on its own.
         })
         cls.env['shopify.order.ownership.exclusion'].sudo().create({
             'instance_id': cls.source_instance.id,
@@ -353,32 +396,22 @@ class TestRollbackSymmetry(_OwnershipBase):
         })
 
     def test_15_rollback_exclusion_protects_the_source_instance(self):
+        self.assertFalse(self.source_instance.production_cutover_at)
         job = self._create_job(9001, instance=self.source_instance)
         self._run_cron(self._payload(9001, created_at='2026-12-18T00:00:00Z'))
         job.invalidate_recordset()
         self.assertEqual(job.state, 'ignored')
         self.assertFalse(job.sale_order_id)
 
-    def test_15b_without_a_source_side_boundary_the_duplicate_is_not_caught(self):
-        """Documents the limit explicitly: a target-side timestamp alone
-        (PROD-005, item 4) never protects the source -- only a boundary
-        configured ON THE SOURCE makes its own exclusion rows apply."""
-        unprotected = self.env['shopify.instance'].create({
-            'name': 'PROD-005B Unprotected Rollback Source',
-            'shop_domain': 'prod005b-unprotected.myshopify.com',
-            'client_id': 'cid3', 'client_secret': 'csecret3',
-            'order_import_enabled': True,
-            'default_warehouse_id': self.warehouse.id,
-            # No production_cutover_at configured on this one.
-        })
-        self.env['shopify.order.ownership.exclusion'].sudo().create({
-            'instance_id': unprotected.id, 'shopify_order_id': '9002',
-            'reason': 'Already imported into the target database.',
-        })
-        job = self._create_job(9002, instance=unprotected)
-        self._run_cron(self._payload(9002, created_at='2026-12-18T00:00:00Z'))
+    def test_15b_a_non_excluded_order_on_the_same_source_still_imports(self):
+        """The rollback exclusion must not become an overly-broad gate on
+        the source instance -- an unrelated, non-duplicated order must
+        still import normally."""
+        job = self._create_job(9003, instance=self.source_instance)
+        self._run_cron(self._payload(9003, created_at='2026-12-18T00:00:00Z'))
         job.invalidate_recordset()
-        self.assertEqual(job.state, 'done')  # not protected -- by design, see docstring above
+        self.assertEqual(job.state, 'done')
+        self.assertTrue(job.sale_order_id)
 
 
 @tagged('post_install', '-at_install')
