@@ -10,4 +10,7 @@
     <menuitem id="menu_shopify_configuration" name="Configuration" parent="menu_shopify_root" sequence="90"/>
     <menuitem id="menu_shopify_instance" name="Connections" parent="menu_shopify_configuration"
               action="action_shopify_instance" sequence="10"/>
+    <menuitem id="menu_shopify_order_ownership_exclusion" name="Order Ownership Exclusions"
+              parent="menu_shopify_configuration" action="action_shopify_order_ownership_exclusion"
+              sequence="20" groups="sdlc_shopify_connector.group_shopify_manager"/>
 </odoo>

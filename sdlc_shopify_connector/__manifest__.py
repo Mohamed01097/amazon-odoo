@@ -33,6 +33,7 @@
         'security/ir.model.access.csv',
         'views/shopify_instance_views.xml',
         'views/shopify_order_import_job_views.xml',
+        'views/shopify_order_ownership_exclusion_views.xml',
         'views/shopify_sync_log_views.xml',
         'views/sale_order_views.xml',
         'views/menu.xml',

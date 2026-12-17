@@ -1,0 +1,37 @@
+<odoo>
+    <record id="view_shopify_order_ownership_exclusion_list" model="ir.ui.view">
+        <field name="name">shopify.order.ownership.exclusion.list</field>
+        <field name="model">shopify.order.ownership.exclusion</field>
+        <field name="arch" type="xml">
+            <list string="Order Ownership Exclusions" editable="bottom">
+                <field name="instance_id"/>
+                <field name="shopify_order_id"/>
+                <field name="reason"/>
+                <field name="create_uid"/>
+                <field name="create_date"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_shopify_order_ownership_exclusion_form" model="ir.ui.view">
+        <field name="name">shopify.order.ownership.exclusion.form</field>
+        <field name="model">shopify.order.ownership.exclusion</field>
+        <field name="arch" type="xml">
+            <form string="Order Ownership Exclusion">
+                <sheet>
+                    <group>
+                        <field name="instance_id"/>
+                        <field name="shopify_order_id"/>
+                        <field name="reason"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_shopify_order_ownership_exclusion" model="ir.actions.act_window">
+        <field name="name">Order Ownership Exclusions</field>
+        <field name="res_model">shopify.order.ownership.exclusion</field>
+        <field name="view_mode">list,form</field>
+    </record>
+</odoo>

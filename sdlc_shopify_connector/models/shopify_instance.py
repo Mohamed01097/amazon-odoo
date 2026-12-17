@@ -190,6 +190,34 @@ class ShopifyInstance(models.Model):
              "from the same point rather than silently skipping a gap.",
     )
 
+    # PROD-005B: cross-database cutover ownership boundary. Unset by
+    # default -- an instance with no value configured here is completely
+    # unaffected by any ownership check anywhere in this module (see
+    # ``shopify.order.import.job._resolve_ownership``), preserving every
+    # existing instance's current behavior exactly.
+    #
+    # Boundary is INCLUSIVE on this timestamp: an order whose Shopify
+    # ``createdAt`` is >= this value is treated as this connection's own
+    # production order and processed normally. An order created strictly
+    # before this value is pre-cutover and is never auto-imported here --
+    # it is either a recorded historical exclusion (see
+    # ``shopify.order.ownership.exclusion``) or held for manual review.
+    # Always stored and compared in UTC, matching every other Datetime
+    # field on this model (Odoo's own convention).
+    production_cutover_at = fields.Datetime(
+        'Production Cutover (UTC)', groups='sdlc_shopify_connector.group_shopify_manager',
+        copy=False,
+        help="Leave empty for an instance with no cross-database ownership "
+             "boundary (the default -- existing behavior is unchanged). "
+             "Once set, only orders whose Shopify creation time is on or "
+             "after this UTC timestamp are imported automatically by this "
+             "connection; anything created strictly before it is treated "
+             "as pre-cutover and is only imported if explicitly recorded "
+             "as this connection's own order under Order Ownership "
+             "Exclusions -- otherwise it is held, unimported, for manual "
+             "review rather than silently skipped or silently imported.",
+    )
+
     # ------------------------------------------------------------------
     # Token lifecycle
     # ------------------------------------------------------------------

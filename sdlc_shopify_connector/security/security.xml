@@ -53,4 +53,11 @@
         <field name="domain_force">[('instance_id.company_id', 'in', company_ids)]</field>
         <field name="groups" eval="[Command.link(ref('sdlc_shopify_connector.group_shopify_user'))]"/>
     </record>
+
+    <record id="rule_shopify_order_ownership_exclusion_company" model="ir.rule">
+        <field name="name">Shopify order ownership exclusions by company</field>
+        <field name="model_id" ref="model_shopify_order_ownership_exclusion"/>
+        <field name="domain_force">[('instance_id.company_id', 'in', company_ids)]</field>
+        <field name="groups" eval="[Command.link(ref('sdlc_shopify_connector.group_shopify_user'))]"/>
+    </record>
 </odoo>

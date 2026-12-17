@@ -47,6 +47,9 @@
                     <group string="Missed-Order Recovery">
                         <field name="last_recovery_checkpoint_at" readonly="1"/>
                     </group>
+                    <group string="Production Cutover Ownership" groups="sdlc_shopify_connector.group_shopify_manager">
+                        <field name="production_cutover_at"/>
+                    </group>
                 </sheet>
             </form>
         </field>

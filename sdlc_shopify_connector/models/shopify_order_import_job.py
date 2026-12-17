@@ -16,7 +16,9 @@ connector only ever depends on one, already-verified, data shape.
 
 import json
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone
+
+from dateutil import parser as date_parser
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError
@@ -115,6 +117,11 @@ class ShopifyOrderImportJob(models.Model):
         ('done', 'Done'),
         ('ignored', 'Ignored'),
         ('failed', 'Failed'),
+        # PROD-005B: a pre-cutover order with no recorded owner -- held,
+        # unimported, pending a human decision. Never auto-retried (the
+        # cron's claim loop only ever picks up 'draft'), and never
+        # silently discarded.
+        ('needs_review', 'Needs Review (Pre-Cutover)'),
     ], default='draft', required=True, index=True)
 
     shopify_order_id = fields.Char(
@@ -268,6 +275,34 @@ class ShopifyOrderImportJob(models.Model):
 
         data = self._fetch_order_data()
 
+        # PROD-005B: ownership must be resolved before any cancellation
+        # check or sale-order creation -- this is the one authoritative
+        # choke point every path (live webhook, delayed/duplicate
+        # delivery, recovery sweep, manual retry) converges on, per the
+        # module docstring. Uses Shopify's own authoritative createdAt
+        # (just fetched above), never a webhook receipt time.
+        outcome, detail = self._resolve_ownership(instance, data)
+        if outcome == 'fail_closed':
+            raise ValueError(detail)
+        if outcome == 'excluded':
+            self._mark_ignored_excluded(detail)
+            log.log_success(_(
+                "Shopify order %(name)s is excluded on this connection "
+                "(owned by another database); no sale order was created.",
+                name=data.get('order_name') or self.shopify_order_id,
+            ))
+            return
+        if outcome == 'needs_review':
+            self._mark_needs_review(detail)
+            log.log_success(_(
+                "Shopify order %(name)s predates this connection's "
+                "production cutover and is not recorded as owned "
+                "elsewhere; held for manual review, no sale order was "
+                "created.",
+                name=data.get('order_name') or self.shopify_order_id,
+            ))
+            return
+
         # QA-012: the authoritative fetch above already carries Shopify's own
         # cancellation flag. An order cancelled before this, its first-ever
         # import attempt, must never become a confirmed sale.order -- no
@@ -331,6 +366,116 @@ class ShopifyOrderImportJob(models.Model):
                 name=data.get('order_name') or self.shopify_order_id,
                 cancelled_at=data.get('cancelled_at'),
             ),
+        })
+
+    # ------------------------------------------------------------------
+    # PROD-005B: cross-database cutover ownership
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_shopify_datetime(value):
+        """Parse an ISO-8601 Shopify timestamp (any offset, or 'Z') into a
+        naive UTC datetime -- Odoo's own Datetime convention, and directly
+        comparable to ``shopify.instance.production_cutover_at``. Returns
+        None, never a guess, for anything missing or unparseable; callers
+        must fail closed on None when an ownership boundary is configured.
+        """
+        if not value:
+            return None
+        try:
+            parsed = date_parser.isoparse(value)
+        except (ValueError, TypeError):
+            return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+
+    def _resolve_ownership(self, instance, data):
+        """Decide whether this connection may import this order.
+
+        Returns ``(outcome, detail)``:
+
+        - ``('allowed', None)``: no boundary configured on this
+          connection (the default), or the order's authoritative
+          creation time is on or after ``production_cutover_at`` --
+          process normally. This is the *only* outcome for every
+          instance that never sets the field, so existing behavior for
+          unrestricted instances is completely unchanged.
+        - ``('excluded', reason)``: the order predates the boundary and
+          is recorded under ``shopify.order.ownership.exclusion`` as
+          owned by another database.
+        - ``('needs_review', detail)``: the order predates the boundary
+          and has no recorded owner -- never silently imported, never
+          silently discarded.
+        - ``('fail_closed', detail)``: a boundary is configured but
+          Shopify's authoritative ``createdAt`` could not be parsed --
+          never guessed.
+        """
+        self.ensure_one()
+        cutover_at = instance.sudo().production_cutover_at
+        if not cutover_at:
+            return ('allowed', None)
+
+        created_at_utc = self._parse_shopify_datetime(data.get('created_at'))
+        if created_at_utc is None:
+            return ('fail_closed', _(
+                "Ownership boundary is configured for this connection "
+                "(production cutover %(cutover)s UTC) but Shopify's "
+                "authoritative createdAt (%(raw)r) for order %(name)s could "
+                "not be parsed. Failing closed: not imported.",
+                cutover=cutover_at, raw=data.get('created_at'),
+                name=data.get('order_name') or self.shopify_order_id,
+            ))
+
+        # Inclusive lower bound: on or after cutover is this connection's
+        # own production order.
+        if created_at_utc >= cutover_at:
+            return ('allowed', None)
+
+        exclusion = self.env['shopify.order.ownership.exclusion'].sudo().search([
+            ('instance_id', '=', instance.id),
+            ('shopify_order_id', '=', self.shopify_order_id),
+        ], limit=1)
+        if exclusion:
+            return ('excluded', exclusion.reason)
+
+        return ('needs_review', _(
+            "Order %(name)s was created %(created)s UTC, before this "
+            "connection's production cutover (%(cutover)s UTC), and is "
+            "not recorded as owned by another database. Held for manual "
+            "review -- not auto-imported.",
+            name=data.get('order_name') or self.shopify_order_id,
+            created=created_at_utc, cutover=cutover_at,
+        ))
+
+    def _mark_ignored_excluded(self, reason):
+        """Terminal outcome for a pre-cutover order explicitly recorded as
+        owned by another database. Mirrors ``_mark_ignored_cancelled``'s
+        reasoning exactly: a terminal state means the cron's own
+        ``WHERE state = 'draft'`` claim can never re-pick this job up,
+        and a later duplicate delivery or recovery-sweep re-find is
+        already a no-op via ``_queue_job``'s own dedupe check finding
+        this same row.
+        """
+        self.ensure_one()
+        self.sudo().write({
+            'state': 'ignored',
+            'next_run_at': False,
+            'last_error_message': _(
+                "Excluded: this order belongs to another database. %(reason)s",
+                reason=reason,
+            ),
+        })
+
+    def _mark_needs_review(self, detail):
+        """Held, unimported, pending a human decision -- see
+        ``_resolve_ownership``'s ``needs_review`` outcome.
+        """
+        self.ensure_one()
+        self.sudo().write({
+            'state': 'needs_review',
+            'next_run_at': False,
+            'last_error_message': detail,
         })
 
     def _find_sale_order(self):

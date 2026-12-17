@@ -7,3 +7,4 @@ from . import test_shopify_product_matching
 from . import test_shopify_bosta_integration
 from . import test_shopify_order_import_qa012
 from . import test_shopify_security_prod003
+from . import test_shopify_cutover_ownership_prod005b
