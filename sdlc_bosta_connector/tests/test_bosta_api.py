@@ -125,10 +125,93 @@ class TestBostaAPI(TransactionCase):
             with self.assertRaises(BostaError):
                 self.api.create_delivery({'type': 10})
 
-    def test_tracking_endpoint_path(self):
-        with patch(REQUESTS_PATH, return_value=fake_response(200, {})) as mocked:
+    def test_tracking_uses_the_search_endpoint_not_the_nonexistent_tracking_path(self):
+        """QA-014: ``GET deliveries/{id}/tracking`` returns a bare 404 on
+        Bosta's real API (confirmed live, every version prefix, both the
+        tracking number and the internal delivery id). ``POST
+        deliveries/search`` is the endpoint that actually serves this
+        data (confirmed live against the same real delivery)."""
+        body = {'success': True, 'data': {'deliveries': [
+            {'_id': 'd1', 'trackingNumber': 'TN123', 'state': {'code': 10}},
+        ]}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)) as mocked:
             self.api.get_delivery_tracking('TN123')
-        self.assertEqual(
-            mocked.call_args[0][1],
-            f'https://app.bosta.co{API_BASE_PATH}/deliveries/TN123/tracking',
-        )
+        args, kwargs = mocked.call_args
+        self.assertEqual(args[0], 'post')
+        self.assertEqual(args[1], f'https://app.bosta.co{API_BASE_PATH}/deliveries/search')
+        self.assertEqual(kwargs['json'], {'trackingNumbers': ['TN123']})
+
+    def test_tracking_rejects_an_ambiguous_multi_result_response(self):
+        """A single-tracking-number search returning more than one
+        delivery is itself a signal something is wrong -- never resolved
+        by silently picking the first entry."""
+        body = {'success': True, 'data': {'deliveries': [
+            {'_id': 'd1', 'trackingNumber': 'TN123', 'state': {'code': 10}},
+            {'_id': 'd2', 'trackingNumber': 'TN123', 'state': {'code': 45}},
+        ]}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            with self.assertRaises(BostaError) as ctx:
+                self.api.get_delivery_tracking('TN123')
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_tracking_rejects_a_mismatched_delivery_identity(self):
+        """The one result must actually be the delivery asked about --
+        a response mix-up or fuzzy match must never be trusted."""
+        body = {'success': True, 'data': {'deliveries': [
+            {'_id': 'd9', 'trackingNumber': 'SOME-OTHER-NUMBER', 'state': {'code': 10}},
+        ]}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            with self.assertRaises(BostaError) as ctx:
+                self.api.get_delivery_tracking('TN123')
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_tracking_rejects_a_delivery_with_no_tracking_number_at_all(self):
+        """A returned delivery missing its own trackingNumber field
+        cannot have its identity verified -- fail closed, never trust it."""
+        body = {'success': True, 'data': {'deliveries': [
+            {'_id': 'd1', 'state': {'code': 10}},
+        ]}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            with self.assertRaises(BostaError):
+                self.api.get_delivery_tracking('TN123')
+
+    def test_tracking_unwraps_the_single_delivery_from_the_search_array(self):
+        """The public return shape is unchanged (a single delivery under
+        ``data``) so ``_queue_from_poll`` needs no change at all --
+        only the internal HTTP call differs."""
+        body = {
+            'success': True, 'message': 'Done successfully.',
+            'data': {'deliveries': [{'_id': 'd1', 'trackingNumber': 'TN123', 'state': {'code': 45}}]},
+        }
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            result = self.api.get_delivery_tracking('TN123')
+        self.assertEqual(result['data']['_id'], 'd1')
+        self.assertEqual(result['data']['state']['code'], 45)
+
+    def test_tracking_raises_clearly_when_no_delivery_matches(self):
+        """An unknown tracking number: the search endpoint itself
+        succeeds (200) with an empty result -- never silently treated
+        as success, and never a guessed state."""
+        body = {'success': True, 'data': {'deliveries': []}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            with self.assertRaises(BostaError) as ctx:
+                self.api.get_delivery_tracking('TN123')
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_tracking_http_404_still_raises_via_existing_error_handling(self):
+        """A genuine 404 on the search call itself (e.g. a credentials or
+        routing problem) still goes through the existing, unmodified
+        4xx handling -- non-retryable, with the response payload kept
+        for audit."""
+        body = {'message': 'Not found'}
+        with patch(REQUESTS_PATH, return_value=fake_response(404, body)):
+            with self.assertRaises(BostaError) as ctx:
+                self.api.get_delivery_tracking('TN123')
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_tracking_malformed_response_raises_clearly(self):
+        body = {'success': True, 'data': {'deliveries': 'not-a-list'}}
+        with patch(REQUESTS_PATH, return_value=fake_response(200, body)):
+            with self.assertRaises(BostaError):
+                self.api.get_delivery_tracking('TN123')

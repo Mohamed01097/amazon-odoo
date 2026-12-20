@@ -227,8 +227,68 @@ class BostaAPI:
         return data
 
     def get_delivery_tracking(self, tracking_number):
-        """Read the tracking timeline for one delivery (used for reconciliation)."""
-        return self._request('get', f'deliveries/{tracking_number}/tracking')
+        """Read the current state of one delivery (used for reconciliation).
+
+        QA-014: ``GET deliveries/{id}/tracking`` -- the path this method
+        used until now -- does not exist on Bosta's real API; it returned
+        a bare 404 (no JSON body) for a genuine, already-booked, real
+        delivery, confirmed by direct testing across every plausible
+        version prefix (v0/v1/v2) and both the tracking number and the
+        internal delivery id. ``POST deliveries/search`` is the endpoint
+        Bosta's own search actually serves this data from (confirmed
+        live, same account, same delivery, 200 with the delivery's
+        current ``state``). The public return shape is unchanged --
+        still the raw envelope with a single delivery under ``data`` --
+        so ``_queue_from_poll`` needs no change at all.
+        """
+        result = self._request(
+            'post', 'deliveries/search', payload={'trackingNumbers': [tracking_number]},
+        )
+        data = result.get('data') if isinstance(result, dict) else None
+        deliveries = (data or {}).get('deliveries') if isinstance(data, dict) else None
+        if not isinstance(deliveries, list) or not deliveries:
+            raise BostaError(
+                f"Bosta returned no delivery matching tracking number "
+                f"{tracking_number}.",
+                retryable=False,
+                payload=result,
+            )
+        if len(deliveries) > 1:
+            # Ambiguous: never guess which one this call was actually
+            # asking about. A single-tracking-number search returning
+            # more than one result is itself a signal something is
+            # wrong, not something to silently resolve by picking the
+            # first entry.
+            raise BostaError(
+                f"Bosta returned {len(deliveries)} deliveries for tracking "
+                f"number {tracking_number}; expected exactly one.",
+                retryable=False,
+                payload=result,
+            )
+        delivery = deliveries[0]
+        if not isinstance(delivery, dict):
+            raise BostaError(
+                f"Bosta returned a malformed delivery record for "
+                f"tracking number {tracking_number}.",
+                retryable=False,
+                payload=result,
+            )
+        # Identity check: the one result must actually be the delivery
+        # asked about, not merely "the first thing the search returned" --
+        # a fuzzy/partial match or a response mix-up must never be
+        # trusted silently.
+        returned_tracking = delivery.get('trackingNumber')
+        if returned_tracking != tracking_number:
+            raise BostaError(
+                f"Bosta's search response for tracking number "
+                f"{tracking_number} returned a mismatched delivery "
+                f"(trackingNumber={returned_tracking!r}); refusing to use it.",
+                retryable=False,
+                payload=result,
+            )
+        result = dict(result)
+        result['data'] = delivery
+        return result
 
     def get_cities(self):
         """List Bosta cities. Non-destructive; useful to validate credentials."""
