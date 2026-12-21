@@ -112,7 +112,7 @@ class TestAmazonInventoryReconciliationPhase6(TransactionCase):
 
     @staticmethod
     def _summary(sku, sellable=0, reserved=0, unsellable=0,
-                 working=0, shipped=0, receiving=0):
+                 working=0, shipped=0, receiving=0, customer_orders=0):
         return {
             'asin': 'B0RECONTEST',
             'fnSku': 'X00%s' % sku,
@@ -129,9 +129,12 @@ class TestAmazonInventoryReconciliationPhase6(TransactionCase):
                 'inboundReceivingQuantity': receiving,
                 'reservedQuantity': {
                     'totalReservedQuantity': reserved,
-                    'pendingCustomerOrderQuantity': reserved,
+                    # customer_orders is the part of Reserved that Odoo still
+                    # holds in Sellable until the order ships; the rest is
+                    # FC processing and is compared with Odoo Reserved.
+                    'pendingCustomerOrderQuantity': customer_orders,
                     'pendingTransshipmentQuantity': 0,
-                    'fcProcessingQuantity': 0,
+                    'fcProcessingQuantity': reserved - customer_orders,
                 },
                 'unfulfillableQuantity': {
                     'totalUnfulfillableQuantity': unsellable,
@@ -188,7 +191,7 @@ class TestAmazonInventoryReconciliationPhase6(TransactionCase):
         self.assertEqual(line.difference_reserved, 0)
         self.assertEqual(line.difference_unsellable, 0)
         self.assertEqual(line.amazon_inbound_working, 7)
-        self.assertEqual(line.amazon_reserved_customer_orders, 10)
+        self.assertEqual(line.amazon_reserved_customer_orders, 0)
         self.assertEqual(line.amazon_total, 69)
         self.assertEqual(line.asin, 'B0RECONTEST')
         self.assertEqual(line.fnsku, 'X00RC-MATCH')
@@ -198,6 +201,22 @@ class TestAmazonInventoryReconciliationPhase6(TransactionCase):
         self.assertEqual(run.matched_count, 1)
         self.assertEqual(run.issue_count, 0)
         self.assertTrue(run.completed_at)
+
+    def test_a2_pending_customer_orders_stay_in_odoo_sellable(self):
+        """Amazon Reserved pendingCustomerOrder units are still Sellable in Odoo."""
+        product, _amazon_product = self._create_product('RC-CUSTORD')
+        self._put_stock(product, self.instance.fba_sellable_location_id, 53)
+
+        line = self._run(self._summary(
+            'RC-CUSTORD', sellable=50, reserved=3, customer_orders=3,
+        )).reconciliation_ids
+
+        self.assertEqual(line.status, 'matched')
+        self.assertEqual(line.difference_sellable, 0)
+        self.assertEqual(line.difference_reserved, 0)
+        self.assertEqual(line.amazon_reserved_customer_orders, 3)
+        self.assertEqual(line.amazon_sellable, 50)   # raw Amazon value is stored unchanged
+        self.assertEqual(line.amazon_reserved, 3)
 
     def test_b_sellable_mismatch_never_changes_stock_automatically(self):
         product, _amazon_product = self._create_product('RC-SELLABLE')

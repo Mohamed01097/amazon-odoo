@@ -17,11 +17,16 @@ class TestPhase24DiagnosticSafety(TransactionCase):
         super().setUp()
         import importlib.util
         import sys
-        spec = importlib.util.spec_from_file_location(
-            'phase24_diagnostic',
-            '/tmp/claude-1001/-home-odoo16-odoo-v19-amazon-odoo/'
-            'a0ae3b87-569d-426d-8cf7-86e84f5f26bd/scratchpad/phase24_diagnostic.py',
+        import os
+        # The diagnostic script is a developer-side tool that is not shipped in the
+        # module. Use PHASE24_DIAGNOSTIC_PATH or a copy next to this test; skip
+        # (instead of erroring) when neither exists.
+        script_path = os.environ.get('PHASE24_DIAGNOSTIC_PATH') or os.path.join(
+            os.path.dirname(__file__), 'phase24_diagnostic.py',
         )
+        if not os.path.exists(script_path):
+            self.skipTest('phase24_diagnostic.py not available')
+        spec = importlib.util.spec_from_file_location('phase24_diagnostic', script_path)
         self.diag = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.diag)
         self.guard = self.diag.RequestGuard(max_requests=14)

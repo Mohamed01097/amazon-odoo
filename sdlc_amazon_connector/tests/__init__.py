@@ -32,3 +32,4 @@ from . import test_fba_appointment_slots
 from . import test_phase23_uat
 from . import test_phase24_diagnostic_safety
 from . import test_amazon_security_prod003
+from . import test_patch_classification_fees_reserved

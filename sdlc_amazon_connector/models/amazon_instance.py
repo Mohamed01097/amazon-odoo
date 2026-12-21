@@ -85,6 +85,9 @@ SETTLEMENT_ACCOUNTING_FIELDS = {
     'amazon_clearing_account_id',
     'amazon_sales_account_id', 'amazon_refund_account_id',
     'amazon_fee_account_id', 'amazon_fba_fee_account_id',
+    'amazon_referral_fee_account_id', 'amazon_storage_fee_account_id',
+    'amazon_advertising_account_id', 'amazon_refund_fee_account_id',
+    'amazon_shipping_service_fee_account_id',
     'amazon_reimbursement_account_id', 'amazon_promotion_account_id',
     'amazon_adjustment_account_id', 'amazon_shipping_account_id',
     'amazon_tax_account_id', 'amazon_other_credit_account_id',
@@ -357,6 +360,31 @@ class AmazonInstance(models.Model):
     amazon_fba_fee_account_id = fields.Many2one(
         'account.account', string='Amazon FBA Fee Account', check_company=True,
         ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+    )
+    amazon_referral_fee_account_id = fields.Many2one(
+        'account.account', string='Referral / Commission Fee Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Optional. Falls back to Amazon Fee Account when empty.',
+    )
+    amazon_storage_fee_account_id = fields.Many2one(
+        'account.account', string='Storage Fee Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Optional. Falls back to Amazon FBA Fee Account when empty.',
+    )
+    amazon_advertising_account_id = fields.Many2one(
+        'account.account', string='Advertising (PPC) Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Optional. Falls back to Amazon Fee Account when empty.',
+    )
+    amazon_refund_fee_account_id = fields.Many2one(
+        'account.account', string='Refund Administration Fee Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Optional. Falls back to Amazon Fee Account when empty.',
+    )
+    amazon_shipping_service_fee_account_id = fields.Many2one(
+        'account.account', string='Shipping / Service Fee Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Optional. Falls back to Amazon Fee Account when empty.',
     )
     amazon_reimbursement_account_id = fields.Many2one(
         'account.account', string='Amazon Reimbursement Account', check_company=True,
@@ -658,6 +686,9 @@ class AmazonInstance(models.Model):
         'amazon_clearing_account_id',
         'amazon_sales_account_id', 'amazon_refund_account_id',
         'amazon_fee_account_id', 'amazon_fba_fee_account_id',
+        'amazon_referral_fee_account_id', 'amazon_storage_fee_account_id',
+        'amazon_advertising_account_id', 'amazon_refund_fee_account_id',
+        'amazon_shipping_service_fee_account_id',
         'amazon_reimbursement_account_id', 'amazon_promotion_account_id',
         'amazon_adjustment_account_id', 'amazon_shipping_account_id',
         'amazon_tax_account_id', 'amazon_other_credit_account_id',
@@ -668,6 +699,9 @@ class AmazonInstance(models.Model):
             'amazon_clearing_account_id', 'amazon_sales_account_id',
             'amazon_refund_account_id', 'amazon_fee_account_id',
             'amazon_fba_fee_account_id', 'amazon_reimbursement_account_id',
+            'amazon_referral_fee_account_id', 'amazon_storage_fee_account_id',
+            'amazon_advertising_account_id', 'amazon_refund_fee_account_id',
+            'amazon_shipping_service_fee_account_id',
             'amazon_promotion_account_id', 'amazon_adjustment_account_id',
             'amazon_shipping_account_id', 'amazon_tax_account_id',
             'amazon_other_credit_account_id', 'amazon_other_debit_account_id',

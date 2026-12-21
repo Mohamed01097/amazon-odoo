@@ -286,6 +286,22 @@ class AmazonInventoryReconciliationRun(models.Model):
         }
 
     @staticmethod
+    def _comparison_values(amazon_values, reserved_customer_orders):
+        """Amazon values as comparable with Odoo stock.
+
+        Amazon Reserved includes pendingCustomerOrder units. In Odoo those units
+        stay in Sellable until the order ships, so comparing raw buckets shows a
+        permanent false mismatch. Move them back to Sellable for comparison only;
+        stored Amazon quantities stay raw, and no Sellable->Reserved transfer is
+        ever suggested for them.
+        """
+        values = dict(amazon_values)
+        moved = min(max(reserved_customer_orders or 0.0, 0.0), values.get('reserved', 0.0))
+        values['sellable'] = values.get('sellable', 0.0) + moved
+        values['reserved'] = values.get('reserved', 0.0) - moved
+        return values
+
+    @staticmethod
     def _classification(amazon_values, odoo_values, rounding):
         differences = {
             key: amazon_values[key] - odoo_values[key]
@@ -368,7 +384,10 @@ class AmazonInventoryReconciliationRun(models.Model):
                 odoo_values = self._odoo_quantities(odoo_product, locations)
                 rounding = odoo_product.uom_id.rounding or 0.01
                 differences, suggested, status, severity = self._classification(
-                    amazon_values, odoo_values, rounding,
+                    self._comparison_values(
+                        amazon_values, summary.get('reserved_customer_orders', 0.0),
+                    ),
+                    odoo_values, rounding,
                 )
             else:
                 odoo_values = dict.fromkeys(
@@ -912,7 +931,10 @@ class AmazonInventoryReconciliation(models.Model):
                 'transit': line.amazon_inbound,
             }
             differences, suggested, status, severity = line.run_id._classification(
-                amazon_values, odoo_values, line.odoo_product_id.uom_id.rounding or 0.01,
+                line.run_id._comparison_values(
+                    amazon_values, line.amazon_reserved_customer_orders,
+                ),
+                odoo_values, line.odoo_product_id.uom_id.rounding or 0.01,
             )
             pending = line._pending_sale_quantity()
             amazon_disposition = sum(amazon_values[key] for key in ('sellable', 'reserved', 'unsellable'))

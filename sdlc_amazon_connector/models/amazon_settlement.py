@@ -41,6 +41,17 @@ ACCOUNT_FIELD_BY_CATEGORY = {
     'other_credit': 'amazon_other_credit_account_id',
     'other_debit': 'amazon_other_debit_account_id',
 }
+# Optional, more specific account per fee_category. When the specific field is
+# empty the line falls back to the coarse category mapping above, so existing
+# instances keep working unchanged.
+FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY = {
+    'referral_commission': 'amazon_referral_fee_account_id',
+    'fba_fulfillment': 'amazon_fba_fee_account_id',
+    'storage': 'amazon_storage_fee_account_id',
+    'advertising': 'amazon_advertising_account_id',
+    'refund_administration': 'amazon_refund_fee_account_id',
+    'shipping_service': 'amazon_shipping_service_fee_account_id',
+}
 INVOICE_FINANCIAL_CATEGORIES = {'sale', 'refund', 'promotion', 'tax', 'shipping'}
 # Amazon Egypt's V2 flat file reports dates as DD.MM.YYYY (optionally with a
 # time part), never ISO. dateutil.parse with no hint reads that as MM.DD and
@@ -282,6 +293,12 @@ class AmazonSettlementReport(models.Model):
         'instance_id.amazon_refund_account_id',
         'instance_id.amazon_fee_account_id',
         'instance_id.amazon_fba_fee_account_id',
+        'instance_id.amazon_referral_fee_account_id',
+        'instance_id.amazon_storage_fee_account_id',
+        'instance_id.amazon_advertising_account_id',
+        'instance_id.amazon_refund_fee_account_id',
+        'instance_id.amazon_shipping_service_fee_account_id',
+        'line_ids.fee_category',
         'instance_id.amazon_reimbursement_account_id',
         'instance_id.amazon_promotion_account_id',
         'instance_id.amazon_adjustment_account_id',
@@ -372,6 +389,18 @@ class AmazonSettlementReport(models.Model):
                 'Only an Accounting user who is also an Amazon Manager can create '
                 'settlement entries.'
             ))
+
+    def _account_for_line(self, line):
+        """Return the account for a settlement line (fee_category aware)."""
+        self.ensure_one()
+        instance = self.instance_id
+        if line.normalized_category in ('amazon_fee', 'fba_fee') and line.fee_category:
+            specific = FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY.get(line.fee_category)
+            if specific and instance[specific]:
+                return instance[specific]
+        return instance[ACCOUNT_FIELD_BY_CATEGORY.get(
+            line.normalized_category, 'amazon_suspense_account_id'
+        )]
 
     def _invoice_receivable_target(self, line):
         """Return (account, partner, error) for already-booked invoice value."""
@@ -518,9 +547,7 @@ class AmazonSettlementReport(models.Model):
             if invoice_error:
                 errors.append(invoice_error)
                 continue
-            account = invoice_account or instance[ACCOUNT_FIELD_BY_CATEGORY.get(
-                line.normalized_category, 'amazon_suspense_account_id'
-            )]
+            account = invoice_account or self._account_for_line(line)
             if not account:
                 errors.append(_(
                     'No account mapping is configured for category %(category)s.',
@@ -565,7 +592,7 @@ class AmazonSettlementReport(models.Model):
         invoice_account, partner, invoice_error = self._invoice_receivable_target(line)
         if invoice_error:
             raise UserError(invoice_error)
-        account = invoice_account or instance[ACCOUNT_FIELD_BY_CATEGORY[line.normalized_category]]
+        account = invoice_account or self._account_for_line(line)
         # Amazon positive values are credits to the financial component and a
         # debit to clearing; negative values reverse that direction.
         balance = self.currency_id._convert(
@@ -1295,10 +1322,13 @@ class AmazonSettlementReportLine(models.Model):
             return 'refund', False
         if 'tax' in amount_group or 'tax' in detail:
             return 'tax', False
-        if any(token in amount_group for token in ('itemprice', 'item price', 'principal')):
-            return 'sale', False
+        # Shipping must be tested before the generic ItemPrice test: Amazon
+        # reports customer-paid shipping as amount-type=ItemPrice with
+        # amount-description=Shipping, which previously fell into 'sale'.
         if 'shipping' in amount_group or 'shipping' in detail:
             return 'shipping', False
+        if any(token in amount_group for token in ('itemprice', 'item price', 'principal')):
+            return 'sale', False
         if 'other' in transaction or 'other' in amount_group:
             return ('other_credit' if amount >= 0 else 'other_debit'), False
         return 'unknown', False
