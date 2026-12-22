@@ -362,6 +362,35 @@ class TestTaxInclusivePrices(TestShippingAndFeeAccounts):
         messages = settlement.message_ids.mapped('body')
         self.assertTrue(any('qualified for the VAT-inclusive' in body for body in messages))
 
+    def test_07d_same_order_inconsistent_reference_never_produces_a_wrong_split(self):
+        """PROD-011: proves the key safety invariant -- the no-order-reference
+        fallback is a strict superset of the per-order check (it always finds
+        at least the same conflicting tax rows, since they are the same
+        settlement lines), so a line can never be split when its own order
+        actually has an explicit tax row, even if a *different* line of the
+        very same real-world order is missing its order reference entirely.
+        The failure mode is always "stays gross" (safe), never "split when
+        it should not have" (incorrect) -- both lines must stay gross here."""
+        self.instance.write({'settlement_prices_include_tax': True, 'settlement_tax_rate': 14.0})
+        body = '\n'.join([
+            '\t'.join(SETTLEMENT_HEADER),
+            self._settlement_header_row('PATCH-VAT-INCONSISTENT-REF', 100.00 + 14.00 + 22.80 - 15.00),
+            self._settlement_data_row('PATCH-VAT-INCONSISTENT-REF', 'Order', 'ItemPrice', 'Principal', 100.00, order_id='ORDER-D'),
+            self._settlement_data_row('PATCH-VAT-INCONSISTENT-REF', 'Order', 'ItemPrice', 'Tax', 14.00, order_id='ORDER-D'),
+            # Same real-world order's shipping line, but missing its own order-id.
+            self._settlement_data_row('PATCH-VAT-INCONSISTENT-REF', 'Order', 'ItemPrice', 'Shipping', 22.80),
+            self._settlement_data_row('PATCH-VAT-INCONSISTENT-REF', 'Order', 'ItemFees', 'Commission', -15.00, order_id='ORDER-D'),
+        ]) + '\n'
+        result = self.env['amazon.settlement.report'].sudo().with_company(self.company).import_flat_file(
+            self.instance, body, {'reportId': 'R-PATCH-VAT-INCONSISTENT-REF'})
+        settlement = result['settlements']
+        settlement.sudo().action_create_accounting_entry()
+        totals = self._amount_by_account(settlement.account_move_id)
+        self.assertAlmostEqual(totals['720002'], 100.00)   # sale stayed gross
+        self.assertAlmostEqual(totals['720009'], 22.80)    # shipping stayed gross too
+        self.assertAlmostEqual(totals['720010'], 14.00)    # only the explicit tax row, nothing derived
+        self.assertAlmostEqual(sum(l.debit - l.credit for l in settlement.account_move_id.line_ids), 0.0)
+
     def test_08_amazon_clearing_unaffected_by_the_split(self):
         self.instance.write({'settlement_prices_include_tax': True, 'settlement_tax_rate': 14.0})
         settlement, move = self._import_and_book('PATCH-VAT-CLEARING')
@@ -592,6 +621,29 @@ class TestOrderImportCutoverSafety(TransactionCase):
         })
         self.instance.write({'order_import_cutover_at': fields.Datetime.from_string('2026-12-21 22:00:00')})
         self.assertEqual(future_job.state, 'capped')
+
+    def test_07b_a_queued_draft_job_with_a_stale_window_is_also_superseded(self):
+        """PROD-011: the processing cron picks up a draft job directly by its
+        own stored date_from/date_to -- never re-deriving the window -- so a
+        queued-but-not-yet-started job with a stale window must also be
+        superseded, not just a capped one."""
+        draft_job = self.env['amazon.order.import.job'].sudo().create({
+            'instance_id': self.instance.id,
+            'date_from': self.old_window_from, 'date_to': self.old_window_to,
+            'state': 'draft',
+        })
+        self.instance.write({'order_import_cutover_at': fields.Datetime.from_string('2026-12-21 22:00:00')})
+        self.assertEqual(draft_job.state, 'superseded')
+        self.assertFalse(draft_job._process_next_batch())  # inert, never runs
+
+    def test_07c_a_running_job_is_left_alone_to_finish_safely(self):
+        running_job = self.env['amazon.order.import.job'].sudo().create({
+            'instance_id': self.instance.id,
+            'date_from': self.old_window_from, 'date_to': self.old_window_to,
+            'state': 'running', 'started_at': fields.Datetime.now(),
+        })
+        self.instance.write({'order_import_cutover_at': fields.Datetime.from_string('2026-12-21 22:00:00')})
+        self.assertEqual(running_job.state, 'running')  # not interrupted mid-flight
 
     def test_08_status_sync_for_already_owned_orders_is_unaffected_by_the_cutover(self):
         self.instance.write({'order_import_cutover_at': fields.Datetime.from_string('2026-12-21 22:00:00')})

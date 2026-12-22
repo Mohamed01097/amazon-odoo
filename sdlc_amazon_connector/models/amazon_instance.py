@@ -886,15 +886,24 @@ class AmazonInstance(models.Model):
                 if (old_cutover or False) == (new_cutover or False):
                     continue
                 if new_cutover:
-                    # PROD-010: a capped job always resumes its OWN frozen
+                    # PROD-011: a capped job always resumes its OWN frozen
                     # window, bypassing _get_order_import_window() entirely --
                     # raising the cutover must supersede (never delete) any
                     # existing capped job whose window starts before the new
                     # boundary, or the next cron run would silently resume
-                    # importing from before the approved cutover.
+                    # importing from before the approved cutover. A 'draft'
+                    # (queued, not yet started) job is included too: the
+                    # processing cron picks up draft/running jobs directly by
+                    # their own stored date_from/date_to, never re-deriving
+                    # the window, so a draft job queued before an approved
+                    # cutover would otherwise still run with the stale window
+                    # once crons resume. A 'running' job is deliberately left
+                    # alone -- it has real in-flight work and is allowed to
+                    # finish safely; only its own eventual continuation (once
+                    # capped) would be subject to this same check.
                     superseded = self.env['amazon.order.import.job'].search([
                         ('instance_id', '=', instance.id),
-                        ('state', '=', 'capped'),
+                        ('state', 'in', ('capped', 'draft')),
                         ('date_from', '<', new_cutover),
                     ])
                     superseded.write({'state': 'superseded'})

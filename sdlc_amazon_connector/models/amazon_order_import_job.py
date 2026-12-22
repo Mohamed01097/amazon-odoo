@@ -203,7 +203,7 @@ class AmazonOrderImportJob(models.Model):
 
     def _process_next_batch(self):
         self.ensure_one()
-        if self.state in ('done', 'partial', 'failed'):
+        if self.state in ('done', 'partial', 'failed', 'superseded'):
             return False
 
         now = fields.Datetime.now()
