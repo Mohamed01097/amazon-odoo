@@ -51,6 +51,7 @@ class AmazonOrderImportJob(models.Model):
         ('done', 'Done'),
         ('partial', 'Partial'),
         ('capped', 'Capped — Continuation Pending'),
+        ('superseded', 'Superseded by Production Cutover'),
         ('failed', 'Failed'),
     ], default='draft', required=True, index=True)
 

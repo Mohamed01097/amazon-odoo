@@ -1,0 +1,43 @@
+<odoo>
+    <record id="amazon_manual_settlement_upload_wizard_form" model="ir.ui.view">
+        <field name="name">amazon.manual.settlement.upload.wizard.form</field>
+        <field name="model">amazon.manual.settlement.upload.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Upload Amazon Settlement File">
+                <div class="alert alert-info" role="alert">
+                    Imports an Amazon settlement flat file (.txt/.tsv/.csv) through the
+                    same engine the automatic settlement-report download uses. No
+                    Amazon API call is made. Re-uploading a settlement that already
+                    exists for this instance is blocked, and a settlement with an
+                    already-posted accounting entry can never be re-imported. This
+                    only imports and reconciles the settlement -- creating the
+                    accounting entry remains a separate, explicit step afterward.
+                </div>
+                <group>
+                    <field name="company_id"/>
+                    <field name="instance_id"/>
+                    <field name="filename" invisible="1"/>
+                    <field name="settlement_file" filename="filename"/>
+                </group>
+                <footer>
+                    <button name="action_import" type="object" string="Import" class="btn-primary"/>
+                    <button string="Cancel" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="amazon_manual_settlement_upload_wizard_action" model="ir.actions.act_window">
+        <field name="name">Upload Settlement File</field>
+        <field name="res_model">amazon.manual.settlement.upload.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <menuitem id="amazon_manual_settlement_upload_menu"
+              parent="amazon_accounting_menu"
+              name="Upload Settlement File"
+              action="amazon_manual_settlement_upload_wizard_action"
+              groups="sdlc_amazon_connector.group_amazon_manager,account.group_account_manager"
+              sequence="12"/>
+</odoo>

@@ -386,6 +386,25 @@ class AmazonInstance(models.Model):
         ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
         help='Optional. Falls back to Amazon Fee Account when empty.',
     )
+    settlement_prices_include_tax = fields.Boolean(
+        string='Amazon Prices Include VAT',
+        help='Enable only after accountant confirmation of the intended tax '
+             'treatment. When enabled, sales, shipping, refund and promotion '
+             'lines that carry no explicit tax row are split into net revenue '
+             'and VAT posted to the Amazon Tax Account, at the configured flat '
+             'rate. Requires the Settlement-Based accounting strategy and an '
+             'Amazon Tax Account. Does not apply to Amazon fees, FBA fees, or '
+             'reimbursements -- their tax treatment, if any, is a separate, '
+             'not-yet-implemented decision. Does not support per-product '
+             'exemptions or mixed rates within one settlement; every line this '
+             'applies to is taxed at the single configured rate.',
+    )
+    settlement_tax_rate = fields.Float(
+        string='VAT Rate (%)', default=14.0, digits=(5, 2),
+        help='Flat rate included in Amazon prices when "Amazon Prices Include '
+             'VAT" is enabled. Confirm with the accountant before changing -- '
+             'this single rate is applied to every qualifying line uniformly.',
+    )
     amazon_reimbursement_account_id = fields.Many2one(
         'account.account', string='Amazon Reimbursement Account', check_company=True,
         ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
@@ -457,6 +476,32 @@ class AmazonInstance(models.Model):
     initial_order_import_to = fields.Datetime(
         'Initial Order Import To',
         help="Optional end datetime for the next order import job. Use this for safe initial one-day imports.",
+    )
+    order_import_acknowledge_full_history = fields.Boolean(
+        'Acknowledge Importing Full 30-Day History', default=False,
+        help="Required only when enabling Automatic Order Import with neither "
+             "Initial Order Import From nor a prior Last Order Sync set -- "
+             "otherwise the first import job silently defaults to a 30-day "
+             "lookback of already-fulfilled historical orders, which may "
+             "conflict with an unapproved opening-stock or cutover date. Set "
+             "Initial Order Import From to the approved cutover instant "
+             "instead whenever a bounded start date is intended; only check "
+             "this when genuinely importing all available history is correct.",
+    )
+    order_import_cutover_at = fields.Datetime(
+        'Approved Production Cutover',
+        help="PROD-010: the explicitly approved production boundary -- unlike "
+             "Initial Order Import From (which only bounds the very first "
+             "window), this is a permanent floor applied to every future "
+             "import window, including continuation of an already-capped job. "
+             "Setting or raising this value marks any existing capped job "
+             "whose window starts before it as 'Superseded by Production "
+             "Cutover' so it can never be resumed -- the job record itself is "
+             "kept, never deleted, for audit history. Status/tracking sync for "
+             "already-owned orders is never affected by this field. To import "
+             "a specific pre-cutover order that the business has explicitly "
+             "approved, use 'Import Amazon Order by ID' instead, which has "
+             "never been bound by any import window.",
     )
     order_import_batch_size = fields.Integer(
         'Import Batch Size',
@@ -693,6 +738,8 @@ class AmazonInstance(models.Model):
         'amazon_adjustment_account_id', 'amazon_shipping_account_id',
         'amazon_tax_account_id', 'amazon_other_credit_account_id',
         'amazon_other_debit_account_id', 'amazon_suspense_account_id',
+        'settlement_prices_include_tax', 'settlement_tax_rate',
+        'settlement_accounting_strategy',
     )
     def _check_settlement_accounting_company(self):
         account_fields = (
@@ -708,6 +755,22 @@ class AmazonInstance(models.Model):
             'amazon_suspense_account_id',
         )
         for instance in self:
+            if instance.settlement_prices_include_tax:
+                if not (0.0 < instance.settlement_tax_rate < 100.0):
+                    raise ValidationError(_(
+                        'VAT Rate must be greater than 0 and below 100.'
+                    ))
+                if not instance.amazon_tax_account_id:
+                    raise ValidationError(_(
+                        'Amazon Tax Account is required when "Amazon Prices '
+                        'Include VAT" is enabled.'
+                    ))
+                if instance.settlement_accounting_strategy != 'settlement_based':
+                    raise ValidationError(_(
+                        '"Amazon Prices Include VAT" requires the Settlement-Based '
+                        'accounting strategy. It has no effect under Invoice-Aware '
+                        'accounting; disable it or switch strategy before saving.'
+                    ))
             if (
                 instance.settlement_journal_id
                 and instance.settlement_journal_id.company_id != instance.company_id
@@ -813,6 +876,28 @@ class AmazonInstance(models.Model):
                         "on or after that timestamp, or for orders without a Purchase Date.",
                         cutover=new_cutover,
                     ))
+        if 'order_import_cutover_at' in vals:
+            new_cutover = (
+                fields.Datetime.to_datetime(vals['order_import_cutover_at'])
+                if vals.get('order_import_cutover_at') else False
+            )
+            for instance in self:
+                old_cutover = instance.order_import_cutover_at
+                if (old_cutover or False) == (new_cutover or False):
+                    continue
+                if new_cutover:
+                    # PROD-010: a capped job always resumes its OWN frozen
+                    # window, bypassing _get_order_import_window() entirely --
+                    # raising the cutover must supersede (never delete) any
+                    # existing capped job whose window starts before the new
+                    # boundary, or the next cron run would silently resume
+                    # importing from before the approved cutover.
+                    superseded = self.env['amazon.order.import.job'].search([
+                        ('instance_id', '=', instance.id),
+                        ('state', '=', 'capped'),
+                        ('date_from', '<', new_cutover),
+                    ])
+                    superseded.write({'state': 'superseded'})
         protected_financial_fields = {
             'settlement_accounting_strategy', 'settlement_accounting_cutoff_date',
         }
@@ -861,6 +946,38 @@ class AmazonInstance(models.Model):
                 ('order_id.purchase_date', '>=', cutover_at),
             ])
         return bool(self.env['amazon.fba.sale.stock.event'].sudo().search_count(domain))
+
+    @api.constrains(
+        'order_import_enabled', 'initial_order_import_from', 'last_order_sync',
+        'order_import_acknowledge_full_history',
+    )
+    def _check_order_import_cutoff_acknowledged(self):
+        """Require an explicit choice before the first-ever order import.
+
+        PROD-009: ionic had Automatic Order Import enabled with neither
+        Initial Order Import From nor a prior Last Order Sync set, so the
+        first job silently fell back to importing the last 30 days of
+        already-fulfilled historical orders -- with no business-approved
+        cutover date behind that choice. This blocks that specific cold-start
+        case from recurring silently; it is a no-op for every instance that
+        already has a cutoff or a sync history.
+        """
+        for instance in self:
+            if (
+                instance.order_import_enabled
+                and not instance.initial_order_import_from
+                and not instance.last_order_sync
+                and not instance.order_import_acknowledge_full_history
+            ):
+                raise ValidationError(_(
+                    'Enabling Automatic Order Import for the first time (no '
+                    'Initial Order Import From and no prior sync history) would '
+                    'import the last 30 days of already-fulfilled orders with no '
+                    'approved cutover date behind that choice. Either set '
+                    '"Initial Order Import From" to the approved cutover instant, '
+                    'or check "Acknowledge Importing Full 30-Day History" if '
+                    'importing that full history is genuinely intended.'
+                ))
 
     @api.constrains(
         'company_id',
@@ -1947,6 +2064,13 @@ class AmazonInstance(models.Model):
         else:
             date_from = now - timedelta(days=30)
 
+        # PROD-010: the approved production cutover is an absolute floor on
+        # every future window, regardless of which branch above computed
+        # date_from -- never widened by Initial Order Import From, Last
+        # Order Sync, or the 30-day default falling before it.
+        if self.order_import_cutover_at and date_from < self.order_import_cutover_at:
+            date_from = self.order_import_cutover_at
+
         date_to = self.initial_order_import_to or now
         if date_from and date_to and date_from >= date_to:
             raise UserError("Initial Order Import From must be earlier than Initial Order Import To.")
@@ -1971,12 +2095,24 @@ class AmazonInstance(models.Model):
         # Continuation of a capped job: resume the SAME frozen window via the
         # preserved Amazon paginationToken, so no eligible order is skipped and
         # last_order_sync is only advanced when the window is fully drained.
-        capped_job = self.env['amazon.order.import.job'].search([
+        #
+        # PROD-010: a capped job whose window starts before an approved
+        # production cutover is excluded here even if it was somehow never
+        # transitioned to 'superseded' (write() on order_import_cutover_at
+        # does that normally) -- this is the second, independent layer, not
+        # the only one, so a missed state transition can never silently
+        # resume importing from before the approved boundary.
+        capped_domain = [
             ('instance_id', '=', self.id),
             ('state', '=', 'capped'),
             ('next_token', '!=', False),
             ('fulfillment_channel', '=', fulfillment_channel or False),
-        ], order='id desc', limit=1)
+        ]
+        if self.order_import_cutover_at:
+            capped_domain.append(('date_from', '>=', self.order_import_cutover_at))
+        capped_job = self.env['amazon.order.import.job'].search(
+            capped_domain, order='id desc', limit=1,
+        )
         if capped_job:
             job = self.env['amazon.order.import.job'].create({
                 'instance_id': self.id,

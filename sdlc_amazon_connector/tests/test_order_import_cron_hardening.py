@@ -47,6 +47,10 @@ class TestOrderImportCronHardening(TransactionCase):
             'fba_warehouse_id': wh.id, 'fbm_warehouse_id': wh.id,
             'amazon_sales_tax_id': self.vat14.id,
             'order_import_enabled': False,
+            # PROD-009: this suite enables/disables order import repeatedly to
+            # test the gate itself, unrelated to the cutoff-acknowledgement
+            # safety check -- acknowledge up front so that check never fires here.
+            'order_import_acknowledge_full_history': True,
             'order_import_hold_fba_stock': True,
             'order_import_max_orders_per_job': 10,
         })

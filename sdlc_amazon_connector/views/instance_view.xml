@@ -84,9 +84,12 @@
                             <field name="default_currency_id"/>
                             <field name="initial_order_import_from"/>
                             <field name="initial_order_import_to"/>
+                            <field name="order_import_cutover_at"/>
                             <field name="order_import_batch_size"/>
                             <field name="order_import_overlap_minutes"/>
                             <field name="order_import_enabled"/>
+                            <field name="order_import_acknowledge_full_history"
+                                   invisible="initial_order_import_from or last_order_sync"/>
                             <field name="order_import_hold_fba_stock"/>
                             <field name="order_import_max_orders_per_job"/>
                             <field name="fba_auto_process_from"/>
@@ -128,6 +131,10 @@
                             <field name="amazon_shipping_service_fee_account_id"/>
                             <field name="amazon_reimbursement_account_id"/>
                             <field name="amazon_adjustment_account_id"/>
+                        </group>
+                        <group string="VAT (requires accountant confirmation before enabling)">
+                            <field name="settlement_prices_include_tax"/>
+                            <field name="settlement_tax_rate" invisible="not settlement_prices_include_tax"/>
                         </group>
                         <group string="Other Settlement Amounts">
                             <field name="amazon_other_credit_account_id"/>

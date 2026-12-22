@@ -53,6 +53,11 @@ FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY = {
     'shipping_service': 'amazon_shipping_service_fee_account_id',
 }
 INVOICE_FINANCIAL_CATEGORIES = {'sale', 'refund', 'promotion', 'tax', 'shipping'}
+# Categories whose amounts already contain VAT when the instance is flagged
+# "Amazon Prices Include VAT". Amazon fees, FBA fees and reimbursements are
+# deliberately excluded -- their tax treatment (if any) is a separate,
+# not-yet-implemented, accountant-confirmed decision.
+TAX_INCLUSIVE_CATEGORIES = {'sale', 'refund', 'promotion', 'shipping'}
 # Amazon Egypt's V2 flat file reports dates as DD.MM.YYYY (optionally with a
 # time part), never ISO. dateutil.parse with no hint reads that as MM.DD and
 # dayfirst=True would instead corrupt the ISO timestamps used elsewhere
@@ -615,6 +620,88 @@ class AmazonSettlementReport(models.Model):
             })
         return values
 
+    def _tax_inclusive_applies(self, line):
+        """Whether `line` should be split into net revenue + VAT.
+
+        Returns (applies, ambiguous) -- ambiguous is True whenever the line
+        would otherwise qualify (right category, VAT enabled) but a
+        conflicting explicit tax row suppressed the split. This never flips
+        a line the OTHER way: the error mode here is always "stayed gross
+        when it might not have needed to", never "split when it shouldn't
+        have" -- PROD-010 made this count visible (via action_create_
+        accounting_entry's chatter note) rather than only silently safe.
+
+        Explicit-tax detection is scoped to the same Amazon order when the
+        line carries an order reference (amazon_order_id or order_id_ref) --
+        a settlement genuinely mixing orders with and without their own tax
+        row must not have the presence of one order's tax row silently
+        suppress the VAT split for every other, unrelated order. Lines with
+        no order reference at all (e.g. a standalone ServiceFee/other-
+        transaction line not tied to any order) fall back to the original,
+        more conservative settlement-wide check, since there is no narrower
+        scope available to test against -- and that fallback is itself
+        counted as ambiguous, since it cannot distinguish a genuinely
+        unrelated order's tax row from one that actually applies.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        if not (
+            instance.settlement_prices_include_tax
+            and instance.settlement_tax_rate > 0.0
+            and instance.settlement_accounting_strategy == 'settlement_based'
+            and line.normalized_category in TAX_INCLUSIVE_CATEGORIES
+        ):
+            return False, False
+        order_key = line.amazon_order_id or line.order_id_ref
+        if order_key:
+            conflicting = self.line_ids.filtered(
+                lambda l: l.active and l.normalized_category == 'tax'
+                and (l.amazon_order_id or l.order_id_ref) == order_key)
+        else:
+            conflicting = self.line_ids.filtered(
+                lambda l: l.active and l.normalized_category == 'tax')
+        return not conflicting, bool(conflicting)
+
+    def _split_tax_inclusive_values(self, line, values):
+        """Split a VAT-inclusive journal line into net revenue + VAT lines.
+
+        Rounds the net amount in company currency and derives VAT as the
+        exact remainder (balance - net), so net + VAT always equals the
+        original balance with no rounding residual, and the original
+        Amazon Clearing line (never passed through this method) is
+        unaffected -- the settlement's total balance invariant is preserved.
+        """
+        self.ensure_one()
+        applies, ambiguous = self._tax_inclusive_applies(line)
+        if not applies:
+            return [values], ambiguous
+        instance = self.instance_id
+        if not instance.amazon_tax_account_id:
+            raise UserError(_(
+                'Amazon Tax Account is required when Amazon prices include VAT.'
+            ))
+        divisor = 1.0 + instance.settlement_tax_rate / 100.0
+        company_currency = self.company_id.currency_id
+        balance = values['debit'] - values['credit']
+        net = company_currency.round(balance / divisor)
+        tax = balance - net
+        if company_currency.is_zero(tax):
+            return [values], False
+        net_values = dict(values, debit=max(net, 0.0), credit=max(-net, 0.0))
+        tax_values = dict(
+            values,
+            name=_('Amazon Settlement %(settlement)s | VAT included in %(description)s',
+                   settlement=self.settlement_id,
+                   description=line.amount_description or line.transaction_type or ''),
+            account_id=instance.amazon_tax_account_id.id,
+            debit=max(tax, 0.0), credit=max(-tax, 0.0),
+        )
+        if 'amount_currency' in values:
+            net_ac = self.currency_id.round(values['amount_currency'] / divisor)
+            net_values['amount_currency'] = net_ac
+            tax_values['amount_currency'] = values['amount_currency'] - net_ac
+        return [net_values, tax_values], False
+
     def action_create_accounting_entry(self):
         self.ensure_one()
         self._check_accounting_creation_access()
@@ -638,10 +725,13 @@ class AmazonSettlementReport(models.Model):
             self.deposit_date.date() if self.deposit_date
             else self.settlement_end_date.date()
         )
-        component_values = [
-            self._accounting_move_line_values(line, move_date)
-            for line in self.line_ids.filtered('active')
-        ]
+        component_values = []
+        ambiguous_tax_suppressions = 0
+        for line in self.line_ids.filtered('active'):
+            line_values, ambiguous = self._split_tax_inclusive_values(
+                line, self._accounting_move_line_values(line, move_date))
+            component_values.extend(line_values)
+            ambiguous_tax_suppressions += int(ambiguous)
         company_currency = self.company_id.currency_id
         component_balance = sum(
             values['debit'] - values['credit'] for values in component_values
@@ -702,6 +792,20 @@ class AmazonSettlementReport(models.Model):
         if move.state != 'draft':
             raise UserError(_('Settlement accounting entry was not created in draft.'))
         self.account_move_id = move
+        if ambiguous_tax_suppressions:
+            # PROD-010: this is never a wrong figure -- the suppressed lines
+            # simply stayed at their gross amount, the same as before VAT
+            # splitting existed -- but it must be visible, not silent, so a
+            # genuinely mixed settlement gets a human look rather than an
+            # unreviewed, possibly-too-conservative result.
+            self.message_post(body=_(
+                '%(count)s line(s) that otherwise qualified for the VAT-inclusive '
+                'split were left at their gross amount because an explicit tax row '
+                'exists for the same order (or, for a line with no order reference, '
+                'anywhere in this settlement). Review whether this settlement '
+                'genuinely mixes taxed and VAT-inclusive orders.',
+                count=ambiguous_tax_suppressions,
+            ))
         return self.action_view_accounting_entry()
 
     @api.constrains('account_move_id', 'company_id')
