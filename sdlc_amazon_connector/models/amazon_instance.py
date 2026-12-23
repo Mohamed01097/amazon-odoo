@@ -92,6 +92,7 @@ SETTLEMENT_ACCOUNTING_FIELDS = {
     'amazon_adjustment_account_id', 'amazon_shipping_account_id',
     'amazon_tax_account_id', 'amazon_other_credit_account_id',
     'amazon_other_debit_account_id', 'amazon_suspense_account_id',
+    'amazon_cod_refund_account_id',
 }
 
 
@@ -438,6 +439,17 @@ class AmazonInstance(models.Model):
         ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
         help='Reserved for an explicit future review workflow. Unknown settlement categories block draft creation and are never silently posted here.',
     )
+    amazon_cod_refund_account_id = fields.Many2one(
+        'account.account', string='COD Fee Refund Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Required before any settlement containing a COD fee refund (amount-type '
+             'ItemPrice, amount-description COD) can be posted. Deliberately has no '
+             'fallback to another Amazon account: the correct destination and VAT '
+             'treatment for this amount are an accountant decision (AMAZON-DEV-001) '
+             'that has not yet been made. Leaving this empty blocks accounting-entry '
+             'creation for the affected settlement rather than posting the amount '
+             'anywhere incorrect.',
+    )
 
     # Defaults
     default_currency_id = fields.Many2one('res.currency', string='Default Currency')
@@ -738,6 +750,7 @@ class AmazonInstance(models.Model):
         'amazon_adjustment_account_id', 'amazon_shipping_account_id',
         'amazon_tax_account_id', 'amazon_other_credit_account_id',
         'amazon_other_debit_account_id', 'amazon_suspense_account_id',
+        'amazon_cod_refund_account_id',
         'settlement_prices_include_tax', 'settlement_tax_rate',
         'settlement_accounting_strategy',
     )
@@ -752,7 +765,7 @@ class AmazonInstance(models.Model):
             'amazon_promotion_account_id', 'amazon_adjustment_account_id',
             'amazon_shipping_account_id', 'amazon_tax_account_id',
             'amazon_other_credit_account_id', 'amazon_other_debit_account_id',
-            'amazon_suspense_account_id',
+            'amazon_suspense_account_id', 'amazon_cod_refund_account_id',
         )
         for instance in self:
             if instance.settlement_prices_include_tax:

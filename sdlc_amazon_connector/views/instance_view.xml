@@ -140,6 +140,7 @@
                         <group string="Other Settlement Amounts">
                             <field name="amazon_other_credit_account_id"/>
                             <field name="amazon_other_debit_account_id"/>
+                            <field name="amazon_cod_refund_account_id"/>
                         </group>
                     </group>
                     <separator string="FBA Stock Structure"
