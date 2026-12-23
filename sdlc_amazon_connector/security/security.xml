@@ -396,6 +396,13 @@
         <field name="groups" eval="[Command.link(ref('sdlc_amazon_connector.group_amazon_user'))]"/>
     </record>
 
+    <record id="rule_amazon_opening_balance_log_company" model="ir.rule">
+        <field name="name">Amazon opening balance history by company</field>
+        <field name="model_id" ref="model_amazon_opening_balance_log"/>
+        <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+        <field name="groups" eval="[Command.link(ref('sdlc_amazon_connector.group_amazon_user'))]"/>
+    </record>
+
     <record id="rule_amazon_return_report_company" model="ir.rule">
         <field name="name">Amazon customer return imports by company</field>
         <field name="model_id" ref="model_amazon_return_report"/>

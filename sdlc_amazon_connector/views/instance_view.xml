@@ -37,6 +37,7 @@
                     <button name="action_sync_order_statuses" type="object" string="Sync Order Statuses" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_export_stock" type="object" string="Export Stock" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_stock" type="object" string="Reconcile FBA Inventory" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_open_opening_balance_wizard" type="object" string="FBA Opening Balance" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_update_prices" type="object" string="Push Prices" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_prices" type="object" string="Pull Prices (Amazon→Odoo)" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_export_all_products" type="object" string="Export Products" groups="sdlc_amazon_connector.group_amazon_manager"/>

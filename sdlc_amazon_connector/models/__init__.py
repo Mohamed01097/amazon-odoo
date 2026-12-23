@@ -16,6 +16,7 @@ from . import amazon_inbound_operation_job
 from . import amazon_inbound_shipping
 from . import amazon_inbound_receiving
 from . import amazon_inventory_reconciliation
+from . import amazon_opening_balance
 from . import amazon_fba_inventory
 from . import amazon_rating
 from . import amazon_vcs
