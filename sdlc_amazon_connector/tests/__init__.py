@@ -35,3 +35,4 @@ from . import test_amazon_security_prod003
 from . import test_patch_classification_fees_reserved
 from . import test_manual_settlement_upload_wizard
 from . import test_opening_balance
+from . import test_v6_patch_integration

@@ -296,7 +296,7 @@ class AmazonPayout(models.Model):
                 raise UserError(_('Payout allocation crosses company or Amazon instance.'))
             if settlement.currency_id != self.currency_id:
                 raise UserError(_('Settlement and payout currencies must match.'))
-            if not settlement.account_move_id or settlement.account_move_id.state != 'posted':
+            if not settlement.account_move_id or not settlement._moves_all_posted():
                 raise UserError(_(
                     'Settlement %(settlement)s accounting entry must be posted first.',
                     settlement=settlement.settlement_id,
@@ -742,7 +742,7 @@ class AmazonSettlementPayout(models.Model):
     )
 
     @api.depends(
-        'reported_net_amount', 'account_move_id.state',
+        'reported_net_amount', 'account_move_id.state', 'account_move_ids.state',
         'clearing_move_line_id.amount_residual',
         'clearing_move_line_id.amount_residual_currency',
         'payout_allocation_ids.allocated_amount',
@@ -824,7 +824,7 @@ class AmazonSettlementPayout(models.Model):
     def action_register_payout(self):
         self.ensure_one()
         self.env['amazon.payout']._check_payout_access()
-        if not self.account_move_id or self.account_move_id.state != 'posted':
+        if not self.account_move_id or not self._moves_all_posted():
             raise UserError(_('Post the settlement accounting entry before registering payout evidence.'))
         if self.currency_id.compare_amounts(self.payout_remaining_amount, 0.0) <= 0:
             raise UserError(_('This settlement has no positive payout amount remaining.'))

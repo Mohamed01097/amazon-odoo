@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from dateutil import parser as date_parser
 
@@ -63,9 +64,19 @@ FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY = {
 INVOICE_FINANCIAL_CATEGORIES = {'sale', 'refund', 'promotion', 'tax', 'shipping'}
 # Categories whose amounts already contain VAT when the instance is flagged
 # "Amazon Prices Include VAT". Amazon fees, FBA fees and reimbursements are
-# deliberately excluded -- their tax treatment (if any) is a separate,
-# not-yet-implemented, accountant-confirmed decision.
+# deliberately excluded -- see FEE_VAT_INCLUSIVE_CATEGORIES below for the
+# separate, narrower fee-side split.
 TAX_INCLUSIVE_CATEGORIES = {'sale', 'refund', 'promotion', 'shipping'}
+# Fee categories whose Amazon-reported amount already includes VAT, split
+# when the instance is flagged "Amazon Fees Include VAT". Deliberately
+# excludes 'storage' (storage/removal fees carry their own explicit "Tax on
+# fee" row -- see is_fee_tax -- so splitting the base amount again would
+# double-count that VAT) and 'advertising' (invoiced separately). A line
+# whose own is_fee_tax is True is also never split here regardless of its
+# fee_category, as an additional per-line guard against double extraction.
+FEE_VAT_INCLUSIVE_CATEGORIES = {
+    'referral_commission', 'fba_fulfillment', 'refund_administration', 'shipping_service',
+}
 # Amazon Egypt's V2 flat file reports dates as DD.MM.YYYY (optionally with a
 # time part), never ISO. dateutil.parse with no hint reads that as MM.DD and
 # dayfirst=True would instead corrupt the ISO timestamps used elsewhere
@@ -207,6 +218,13 @@ class AmazonSettlementReport(models.Model):
         'account.move', string='Accounting Entry', readonly=True, copy=False,
         ondelete='restrict', check_company=True, tracking=True,
     )
+    account_move_ids = fields.One2many(
+        'account.move', 'amazon_settlement_id', string='Accounting Entries', readonly=True,
+        help='Every accounting entry generated for this settlement. With "Split Entries '
+             'by Month" there is one per Cairo calendar month; account_move_id is always '
+             'the latest month\'s entry, the one holding the single Amazon Clearing line. '
+             'Without that option this holds exactly account_move_id itself.',
+    )
     accounting_state = fields.Selection([
         ('not_ready', 'Not Ready'), ('ready', 'Ready'),
         ('draft_entry', 'Draft Entry'), ('posted', 'Posted'), ('error', 'Error'),
@@ -293,7 +311,7 @@ class AmazonSettlementReport(models.Model):
             ])
 
     @api.depends(
-        'account_move_id', 'account_move_id.state', 'deposit_date',
+        'account_move_id', 'account_move_id.state', 'account_move_ids.state', 'deposit_date',
         'settlement_end_date', 'state', 'reconciliation_state',
         'parsing_error_count', 'currency_mismatch', 'currency_id',
         'line_ids.active', 'line_ids.normalized_category', 'line_ids.currency_id',
@@ -319,6 +337,8 @@ class AmazonSettlementReport(models.Model):
         'instance_id.amazon_tax_account_id',
         'instance_id.amazon_other_credit_account_id',
         'instance_id.amazon_other_debit_account_id',
+        'instance_id.amazon_month_carry_account_id',
+        'instance_id.settlement_split_by_month',
     )
     def _compute_accounting_status(self):
         for settlement in self:
@@ -333,7 +353,7 @@ class AmazonSettlementReport(models.Model):
             )
             if settlement.account_move_id:
                 settlement.accounting_state = (
-                    'posted' if settlement.account_move_id.state == 'posted' else 'draft_entry'
+                    'posted' if settlement._moves_all_posted() else 'draft_entry'
                 )
                 settlement.accounting_mapping_errors = False
                 continue
@@ -374,10 +394,33 @@ class AmazonSettlementReport(models.Model):
         ])
         return self._open_records(_('Sync Logs'), records._name, records)
 
+    def _all_moves(self):
+        self.ensure_one()
+        return self.account_move_id | self.account_move_ids
+
+    def _moves_all_posted(self):
+        """True only when every accounting entry of this settlement is
+        posted -- with "Split Entries by Month" there can be several, and
+        payout/reconciliation readiness must never treat a settlement as
+        fully posted while any one of its monthly entries is still draft.
+        """
+        self.ensure_one()
+        moves = self._all_moves()
+        return bool(moves) and all(move.state == 'posted' for move in moves)
+
     def action_view_accounting_entry(self):
         self.ensure_one()
         if not self.account_move_id:
             raise UserError(_('No accounting entry has been created for this settlement.'))
+        moves = self._all_moves()
+        if len(moves) > 1:
+            return {
+                'type': 'ir.actions.act_window',
+                'name': _('Amazon Settlement Accounting Entries'),
+                'res_model': 'account.move',
+                'view_mode': 'list,form',
+                'domain': [('id', 'in', moves.ids)],
+            }
         return {
             'type': 'ir.actions.act_window',
             'name': _('Amazon Settlement Accounting Entry'),
@@ -402,6 +445,40 @@ class AmazonSettlementReport(models.Model):
                 'Only an Accounting user who is also an Amazon Manager can create '
                 'settlement entries.'
             ))
+
+    def action_reclassify_lines(self):
+        """Re-run the line classifier against each line's original raw
+        Amazon fields -- for a settlement imported before a classification
+        fix/upgrade, so it benefits without a re-import. Blocked once any
+        accounting entry exists: an entry's journal lines were built from
+        the categories as they stood at creation time, and silently
+        reclassifying the source lines afterwards would desynchronize them
+        from the posted (or draft) entry with no re-reconciliation path.
+        """
+        line_model = self.env['amazon.settlement.report.line']
+        changed = 0
+        for settlement in self:
+            if settlement._all_moves():
+                raise UserError(_(
+                    'Settlement %s already has an accounting entry; reclassification is '
+                    'blocked to avoid desynchronizing it from the lines it was created from.',
+                    settlement.settlement_id,
+                ))
+            for line in settlement.line_ids:
+                category, fee_category = line_model._classify(
+                    line.amazon_transaction_type_raw, line.amazon_amount_type_raw,
+                    line.amount_description, line.promotion_id, line.amount,
+                )
+                is_fee_tax = line_model._is_fee_tax_description(line.amount_description)
+                if (category, fee_category or False, is_fee_tax) != (
+                    line.normalized_category, line.fee_category or False, line.is_fee_tax,
+                ):
+                    line.write({
+                        'normalized_category': category, 'fee_category': fee_category,
+                        'is_fee_tax': is_fee_tax,
+                    })
+                    changed += 1
+        return changed
 
     def _account_for_line(self, line):
         """Return the account for a settlement line (fee_category aware)."""
@@ -518,6 +595,14 @@ class AmazonSettlementReport(models.Model):
         elif clearing.account_type == 'asset_cash':
             errors.append(_('Amazon Clearing Account cannot be a bank or cash account.'))
 
+        if instance.settlement_split_by_month and (self.deposit_date or self.settlement_end_date):
+            default_day = (self.deposit_date or self.settlement_end_date).date()
+            if len(self._accounting_month_groups(default_day)) > 1 and not instance.amazon_month_carry_account_id:
+                errors.append(_(
+                    'This settlement spans more than one calendar month; configure the Month '
+                    'Carry Account to split its entries by month.'
+                ))
+
         for line in lines:
             if line.currency_id != self.currency_id or line.currency_code != self.currency_code:
                 errors.append(_(
@@ -606,6 +691,8 @@ class AmazonSettlementReport(models.Model):
         if invoice_error:
             raise UserError(invoice_error)
         account = invoice_account or self._account_for_line(line)
+        if line.fee_category == 'advertising' and instance.amazon_advertising_partner_id:
+            partner = instance.amazon_advertising_partner_id
         # Amazon positive values are credits to the financial component and a
         # debit to clearing; negative values reverse that direction.
         balance = self.currency_id._convert(
@@ -670,21 +757,59 @@ class AmazonSettlementReport(models.Model):
                 lambda l: l.active and l.normalized_category == 'tax')
         return not conflicting, bool(conflicting)
 
-    def _split_tax_inclusive_values(self, line, values):
-        """Split a VAT-inclusive journal line into net revenue + VAT lines.
+    def _fee_vat_applies(self, line):
+        """Whether a fee `line`'s reported amount should be split into net
+        expense + pending input VAT.
 
-        Rounds the net amount in company currency and derives VAT as the
-        exact remainder (balance - net), so net + VAT always equals the
-        original balance with no rounding residual, and the original
-        Amazon Clearing line (never passed through this method) is
-        unaffected -- the settlement's total balance invariant is preserved.
+        Deliberately independent of _tax_inclusive_applies()'s per-order
+        ambiguity scoping: there is no comparable ambiguity here to detect.
+        The one real double-extraction risk is a line whose OWN Amazon
+        description already says "Tax on fee" (is_fee_tax) -- that figure is
+        Amazon's own explicit VAT amount already, not a VAT-inclusive gross
+        to split again, so such a line is excluded unconditionally,
+        regardless of its fee_category.
         """
         self.ensure_one()
-        applies, ambiguous = self._tax_inclusive_applies(line)
+        instance = self.instance_id
+        return bool(
+            instance.settlement_fees_include_tax
+            and instance.settlement_tax_rate > 0.0
+            and instance.settlement_accounting_strategy == 'settlement_based'
+            and line.normalized_category in ('amazon_fee', 'fba_fee')
+            and line.fee_category in FEE_VAT_INCLUSIVE_CATEGORIES
+            and not line.is_fee_tax
+        )
+
+    def _split_tax_inclusive_values(self, line, values):
+        """Split a VAT-inclusive journal line into net amount + VAT lines.
+
+        Handles both directions with the same net/VAT-remainder arithmetic:
+        sales-side (_tax_inclusive_applies, VAT to the Amazon Tax Account)
+        and fee-side (_fee_vat_applies, VAT to the Pending Input VAT
+        Account) -- the two applicability checks are mutually exclusive by
+        category, so at most one ever applies to a given line. Rounds the
+        net amount in company currency and derives VAT as the exact
+        remainder (balance - net), so net + VAT always equals the original
+        balance with no rounding residual, and the original Amazon Clearing
+        line (never passed through this method) is unaffected -- the
+        settlement's total balance invariant is preserved.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        fee_vat = self._fee_vat_applies(line)
+        if fee_vat:
+            applies, ambiguous = True, False
+            tax_account = instance.amazon_pending_input_tax_account_id
+            if not tax_account:
+                raise UserError(_(
+                    'Pending Input VAT Account is required when Amazon fees include VAT.'
+                ))
+        else:
+            applies, ambiguous = self._tax_inclusive_applies(line)
+            tax_account = instance.amazon_tax_account_id
         if not applies:
             return [values], ambiguous
-        instance = self.instance_id
-        if not instance.amazon_tax_account_id:
+        if not fee_vat and not tax_account:
             raise UserError(_(
                 'Amazon Tax Account is required when Amazon prices include VAT.'
             ))
@@ -701,7 +826,7 @@ class AmazonSettlementReport(models.Model):
             name=_('Amazon Settlement %(settlement)s | VAT included in %(description)s',
                    settlement=self.settlement_id,
                    description=line.amount_description or line.transaction_type or ''),
-            account_id=instance.amazon_tax_account_id.id,
+            account_id=tax_account.id,
             debit=max(tax, 0.0), credit=max(-tax, 0.0),
         )
         if 'amount_currency' in values:
@@ -709,6 +834,37 @@ class AmazonSettlementReport(models.Model):
             net_values['amount_currency'] = net_ac
             tax_values['amount_currency'] = values['amount_currency'] - net_ac
         return [net_values, tax_values], False
+
+    def _accounting_month_groups(self, default_date):
+        """Return [(entry_date, lines)], ordered by month.
+
+        Without "Split Entries by Month" everything is one group dated like
+        before (default_date, every active line). Otherwise lines are
+        grouped by their Cairo-local calendar month -- a transaction at
+        23:30 UTC on the last day of a month is already the 1st in Cairo --
+        and each group is dated by its own last transaction, which is the
+        correct VAT period for that group's lines.
+        """
+        self.ensure_one()
+        lines = self.line_ids.filtered('active')
+        if not self.instance_id.settlement_split_by_month:
+            return [(default_date, lines)]
+        tz = ZoneInfo(self.company_id.partner_id.tz or 'Africa/Cairo')
+        buckets = defaultdict(list)
+        for line in lines:
+            stamp = line.posted_date_time or line.posted_date
+            local_day = (
+                stamp.replace(tzinfo=timezone.utc).astimezone(tz).date() if stamp else default_date
+            )
+            buckets[(local_day.year, local_day.month)].append((local_day, line))
+        groups = []
+        for key in sorted(buckets):
+            items = buckets[key]
+            groups.append((
+                max(day for day, _line in items),
+                self.env['amazon.settlement.report.line'].concat(*[line for _day, line in items]),
+            ))
+        return groups
 
     def action_create_accounting_entry(self):
         self.ensure_one()
@@ -733,13 +889,17 @@ class AmazonSettlementReport(models.Model):
             self.deposit_date.date() if self.deposit_date
             else self.settlement_end_date.date()
         )
-        component_values = []
+        group_values = []
         ambiguous_tax_suppressions = 0
-        for line in self.line_ids.filtered('active'):
-            line_values, ambiguous = self._split_tax_inclusive_values(
-                line, self._accounting_move_line_values(line, move_date))
-            component_values.extend(line_values)
-            ambiguous_tax_suppressions += int(ambiguous)
+        for group_date, group_lines in self._accounting_month_groups(move_date):
+            values_list = []
+            for line in group_lines:
+                line_values, ambiguous = self._split_tax_inclusive_values(
+                    line, self._accounting_move_line_values(line, group_date))
+                values_list.extend(line_values)
+                ambiguous_tax_suppressions += int(ambiguous)
+            group_values.append((group_date, values_list))
+        component_values = [values for _date, values_list in group_values for values in values_list]
         company_currency = self.company_id.currency_id
         component_balance = sum(
             values['debit'] - values['credit'] for values in component_values
@@ -785,20 +945,82 @@ class AmazonSettlementReport(models.Model):
                 currency=self.currency_code,
             ))
 
-        move = self.env['account.move'].with_company(self.company_id).create({
+        Move = self.env['account.move'].with_company(self.company_id)
+        base_vals = {
             'move_type': 'entry',
             'journal_id': self.instance_id.settlement_journal_id.id,
             'company_id': self.company_id.id,
-            'date': move_date,
-            'ref': _('Amazon Settlement %s', self.settlement_id),
             'amazon_instance_id': self.instance_id.id,
-            'line_ids': [
-                *(Command.create(values) for values in component_values),
-                Command.create(clearing_values),
-            ],
-        })
-        if move.state != 'draft':
-            raise UserError(_('Settlement accounting entry was not created in draft.'))
+            'amazon_settlement_id': self.id,
+        }
+        if len(group_values) <= 1:
+            single_date = group_values[0][0] if group_values else move_date
+            move = Move.create(dict(
+                base_vals, date=single_date,
+                ref=_('Amazon Settlement %s', self.settlement_id),
+                line_ids=[
+                    *(Command.create(values) for values in component_values),
+                    Command.create(clearing_values),
+                ],
+            ))
+            if move.state != 'draft':
+                raise UserError(_('Settlement accounting entry was not created in draft.'))
+        else:
+            # The latest month carries the single Amazon Clearing line (payout
+            # evidence stays exactly one line across the whole settlement);
+            # every earlier month balances on its own against the Month Carry
+            # Account, which nets to exactly zero across all of this
+            # settlement's monthly entries -- verified by the arithmetic
+            # below, not merely asserted: each earlier month's carry line is
+            # the negative of that month's own balance (so it alone zeroes
+            # that entry), and the last month's carry line is the sum of
+            # every earlier month's balance (offsetting what their negation
+            # removed), so the carry account's total across all entries is
+            # always exactly zero.
+            carry_account = self.instance_id.amazon_month_carry_account_id
+            carry_id = carry_account.id
+            foreign = self.currency_id != company_currency
+            balances = [
+                sum(v['debit'] - v['credit'] for v in values_list) for _d, values_list in group_values
+            ]
+            currencies = [
+                sum(v.get('amount_currency', 0.0) for v in values_list) for _d, values_list in group_values
+            ]
+            last = len(group_values) - 1
+
+            def carry_line(label, balance, amount_currency):
+                vals = {
+                    'name': _('Amazon Settlement %(settlement)s | %(label)s',
+                              settlement=self.settlement_id, label=label),
+                    'account_id': carry_id,
+                    'debit': max(balance, 0.0), 'credit': max(-balance, 0.0),
+                }
+                if foreign:
+                    vals.update({'currency_id': self.currency_id.id, 'amount_currency': amount_currency})
+                return Command.create(vals)
+
+            moves = Move.browse()
+            move = Move.browse()
+            for index, (group_date, values_list) in enumerate(group_values):
+                lines = [Command.create(values) for values in values_list]
+                if index == last:
+                    lines.append(Command.create(clearing_values))
+                    lines.append(carry_line(
+                        _('Month Carry'), sum(balances[:last]), sum(currencies[:last])))
+                else:
+                    lines.append(carry_line(
+                        _('Month Carry'), -balances[index], -currencies[index]))
+                created = Move.create(dict(
+                    base_vals, date=group_date,
+                    ref=_('Amazon Settlement %(settlement)s (%(month)s)',
+                          settlement=self.settlement_id, month=group_date.strftime('%Y-%m')),
+                    line_ids=lines,
+                ))
+                moves |= created
+                if index == last:
+                    move = created
+            if any(created.state != 'draft' for created in moves):
+                raise UserError(_('Settlement accounting entry was not created in draft.'))
         self.account_move_id = move
         if ambiguous_tax_suppressions:
             # PROD-010: this is never a wrong figure -- the suppressed lines

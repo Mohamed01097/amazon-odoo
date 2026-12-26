@@ -9,6 +9,13 @@ class AccountMoveInherit(models.Model):
     _inherit = 'account.move'
 
     amazon_instance_id = fields.Many2one('amazon.instance', string='Amazon Instance')
+    amazon_settlement_id = fields.Many2one(
+        'amazon.settlement.report', string='Amazon Settlement', index=True,
+        copy=False, ondelete='restrict', readonly=True,
+        help='Set on every accounting entry generated for an Amazon settlement -- with '
+             '"Split Entries by Month" there can be several such entries per settlement, '
+             'each pointing back here; see amazon.settlement.report.account_move_ids.',
+    )
     amazon_order_ref = fields.Char('Amazon Order ID')
     amazon_invoice_number = fields.Char('Amazon Invoice Number')
     is_amazon_invoice = fields.Boolean('Amazon Invoice', default=False)
@@ -18,7 +25,7 @@ class AccountMoveInherit(models.Model):
         """Keep reimbursement financial ownership auditable after normal Odoo posting."""
         result = super().action_post()
         settlements = self.env['amazon.settlement.report'].sudo().search([
-            ('account_move_id', 'in', self.ids),
+            '|', ('account_move_id', 'in', self.ids), ('account_move_ids', 'in', self.ids),
         ])
         for settlement in settlements:
             settlement.line_ids.mapped('reimbursement_id').sudo().write({

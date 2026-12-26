@@ -32,6 +32,20 @@ ADJUSTMENT_CLASSIFIERS = {
     'correction': ('correction', ('correction',)),
     'reimbursement': ('reimbursement', ('reimburse',)),
 }
+# Amazon's one-character Inventory Ledger / Inventory Adjustments reason
+# codes (the flat-file download reports the raw code; the Seller Central UI
+# shows only the longer description already handled by ADJUSTMENT_CLASSIFIERS
+# above). 6, 7, E, H, K, U decrease a sellable/unsellable bucket and are
+# always paired with a matching P increase elsewhere in the ledger -- Amazon's
+# own internal transfer of the same units, not a loss -- so they classify as
+# 'damaged' the same as a free-text "warehouse damage" row; Q/P alone are a
+# disposition change, not a gain or loss, so they classify as 'transfer'.
+ADJUSTMENT_REASON_CODES = {
+    'm': 'lost', 'f': 'found', 'n': 'found', 'd': 'destroyed',
+    '6': 'damaged', '7': 'damaged', 'e': 'damaged', 'h': 'damaged',
+    'k': 'damaged', 'u': 'damaged',
+    'p': 'transfer', 'q': 'transfer', 'o': 'correction',
+}
 
 
 class AmazonSmartAlertPhase7(models.Model):
@@ -228,18 +242,61 @@ class AmazonPhase7StockService(models.AbstractModel):
 
     @api.model
     def apply_return(self, event):
-        """Keep return reports inventory-informational.
+        """Audit-only by default; optionally restock units newer than the
+        last inventory audit when the instance opts into it.
 
-        The FBA customer-return report proves that Amazon received a returned
-        unit and reports its disposition, but applying that row as stock in
-        addition to the FBA Inventory snapshot can count one unit twice.
-        Inventory changes therefore remain in the reviewed reconciliation flow.
+        The FBA customer-return report proves that Amazon received a
+        returned unit and reports its disposition, but applying that row as
+        stock IN ADDITION to the FBA Inventory snapshot can count one unit
+        twice -- any return dated at or before the last completed inventory
+        audit (or, if no audit has run yet, the FBA sale-stock cutover) is
+        already baked into that snapshot/opening balance, so it must stay
+        audit-only. Only a return strictly NEWER than that reference point
+        is real, as-yet-unreflected evidence, and only then -- and only when
+        the instance has explicitly opted into 'restock_after_audit' -- is a
+        stock move created, exactly once (idempotent via linked_stock_move_id
+        and inventory_reflected, both checked before any move is made).
         """
         if event.inventory_reflected:
             event.stock_action_state = 'already_reflected'
             return False
-        event.stock_action_state = 'audit_only'
-        return False
+        instance = event.instance_id
+        if instance.return_stock_policy != 'restock_after_audit':
+            event.stock_action_state = 'audit_only'
+            return False
+        if event.linked_stock_move_id:
+            event.stock_action_state = 'moved'
+            return False
+        reference_at = max(filter(None, [
+            instance.last_inventory_audit_at, instance.fba_sale_stock_cutover_at,
+        ]), default=False)
+        if not event.return_date or not reference_at or event.return_date <= reference_at:
+            # No proof this unit is NEW since the last snapshot -- treat it
+            # as already counted there rather than risk a double restock.
+            event.write({'stock_action_state': 'already_reflected', 'inventory_reflected': True})
+            return False
+        if event.operational_disposition not in ('sellable', 'unsellable'):
+            event.stock_action_state = 'manual_review'
+            return False
+        sellable = event.operational_disposition == 'sellable'
+        source = instance.fba_sold_customer_location_id
+        destination = (
+            instance.fba_sellable_location_id if sellable else instance.fba_unsellable_location_id
+        )
+        if not source or not destination:
+            raise UserError(_("Configure the FBA Sold/Customers and Sellable/Unsellable locations first."))
+        product = event.odoo_product_id
+        picking = self._create_picking(
+            instance, product, event.quantity, source, destination,
+            origin=_("Amazon return %(order)s / %(sku)s", order=event.amazon_order_id or '', sku=event.sku or ''),
+            movement_type='return_sellable' if sellable else 'return_unsellable',
+            validate=True,
+        )
+        event.write({
+            'linked_stock_move_id': picking.move_ids[:1].id,
+            'stock_action_state': 'moved',
+        })
+        return picking
 
     @api.model
     def _removal_source_location(self, instance, disposition):
@@ -679,6 +736,8 @@ class AmazonFBAInventoryAdjustment(models.Model):
     @api.model
     def _category(self, reason, quantity):
         text = str(reason or '').strip().lower().replace('_', ' ')
+        if text in ADJUSTMENT_REASON_CODES:
+            return ADJUSTMENT_REASON_CODES[text]
         for category, (_label, tokens) in ADJUSTMENT_CLASSIFIERS.items():
             if any(token in text for token in tokens):
                 return category

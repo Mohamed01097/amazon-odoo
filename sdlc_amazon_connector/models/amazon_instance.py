@@ -93,6 +93,9 @@ SETTLEMENT_ACCOUNTING_FIELDS = {
     'amazon_tax_account_id', 'amazon_other_credit_account_id',
     'amazon_other_debit_account_id', 'amazon_suspense_account_id',
     'amazon_cod_refund_account_id',
+    'amazon_pending_input_tax_account_id', 'amazon_month_carry_account_id',
+    'settlement_fees_include_tax', 'settlement_split_by_month',
+    'amazon_advertising_partner_id',
 }
 
 
@@ -296,8 +299,15 @@ class AmazonInstance(models.Model):
         ('informational', 'Informational Only'),
         ('event_moves', 'Legacy Event Moves (Disabled)'),
         ('audit_only', 'Reconcile through Inventory Audit Only'),
+        ('restock_after_audit', 'Restock Returns Newer than the Last Inventory Audit'),
     ], default='audit_only', required=True,
-        help="FBA customer-return rows never modify stock. Inventory disposition is applied only through reviewed FBA Inventory Reconciliation.")
+        help="Audit Only: FBA customer-return rows never modify stock; disposition is applied "
+             "only through reviewed FBA Inventory Reconciliation. Restock After Audit: a mapped "
+             "return dated after both the FBA sale-stock cutover and the last completed inventory "
+             "audit moves the unit from Sold/Customers back to FBA Sellable or Unsellable -- a "
+             "return no later audit snapshot could have already counted. An older return is left "
+             "exactly as before (audit-only), since the next audit's snapshot already reflects it; "
+             "nothing is ever moved twice.")
     adjustment_stock_policy = fields.Selection([
         ('informational', 'Informational Only'),
         ('event_moves', 'Create Moves from Trusted Events'),
@@ -395,10 +405,10 @@ class AmazonInstance(models.Model):
              'and VAT posted to the Amazon Tax Account, at the configured flat '
              'rate. Requires the Settlement-Based accounting strategy and an '
              'Amazon Tax Account. Does not apply to Amazon fees, FBA fees, or '
-             'reimbursements -- their tax treatment, if any, is a separate, '
-             'not-yet-implemented decision. Does not support per-product '
-             'exemptions or mixed rates within one settlement; every line this '
-             'applies to is taxed at the single configured rate.',
+             'reimbursements -- see "Amazon Fees Include VAT" for the separate '
+             'fee-side split. Does not support per-product exemptions or mixed '
+             'rates within one settlement; every line this applies to is taxed '
+             'at the single configured rate.',
     )
     settlement_tax_rate = fields.Float(
         string='VAT Rate (%)', default=14.0, digits=(5, 2),
@@ -449,6 +459,49 @@ class AmazonInstance(models.Model):
              'that has not yet been made. Leaving this empty blocks accounting-entry '
              'creation for the affected settlement rather than posting the amount '
              'anywhere incorrect.',
+    )
+    settlement_fees_include_tax = fields.Boolean(
+        string='Amazon Fees Include VAT',
+        help='Enable only after accountant confirmation. When enabled, the reported '
+             'amount of Referral/Commission, FBA Fulfillment, Refund Administration '
+             'and Shipping/Service fee lines is split into net expense and pending '
+             'input VAT, at the configured flat rate, posted to the Pending Input '
+             'VAT Account. A line whose own Amazon description already says "Tax on '
+             'fee" (is_fee_tax) is never split by this -- that amount is Amazon\'s '
+             'own explicit VAT figure already; splitting it again would double-count '
+             'VAT on the same fee. Storage/removal and advertising fees are never '
+             'split here either: storage/removal carries its own explicit "Tax on '
+             'fee" row, and advertising is invoiced separately.',
+    )
+    amazon_pending_input_tax_account_id = fields.Many2one(
+        'account.account', string='Pending Input VAT Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Required when "Amazon Fees Include VAT" is enabled. Holds VAT split out '
+             'of fee amounts until the corresponding Amazon fee e-invoice arrives.',
+    )
+    settlement_split_by_month = fields.Boolean(
+        string='Split Entries by Month',
+        help='Create one accounting entry per Cairo calendar month covered by a '
+             'settlement, each dated by that month\'s last transaction, so VAT lands '
+             'in the correct tax period. The latest month\'s entry holds the single '
+             'Amazon Clearing line (payout evidence stays one line); earlier months '
+             'balance against the Month Carry Account, which nets to zero across all '
+             'of one settlement\'s entries. Leave off for the existing single-entry '
+             'behaviour.',
+    )
+    amazon_month_carry_account_id = fields.Many2one(
+        'account.account', string='Month Carry Account', check_company=True,
+        ondelete='restrict', domain="[('company_ids', 'in', [company_id])]",
+        help='Required when "Split Entries by Month" produces more than one entry '
+             'for a settlement. A technical clearing account that nets to exactly '
+             'zero across that settlement\'s monthly entries; never a bank/cash '
+             'account.',
+    )
+    amazon_advertising_partner_id = fields.Many2one(
+        'res.partner', string='Advertising Vendor',
+        help='Optional. Stamped on advertising (PPC) settlement lines as the '
+             'journal line partner, e.g. when advertising spend is tracked against '
+             'a payable for this vendor.',
     )
 
     # Defaults
@@ -751,7 +804,9 @@ class AmazonInstance(models.Model):
         'amazon_tax_account_id', 'amazon_other_credit_account_id',
         'amazon_other_debit_account_id', 'amazon_suspense_account_id',
         'amazon_cod_refund_account_id',
+        'amazon_pending_input_tax_account_id', 'amazon_month_carry_account_id',
         'settlement_prices_include_tax', 'settlement_tax_rate',
+        'settlement_fees_include_tax', 'settlement_split_by_month',
         'settlement_accounting_strategy',
     )
     def _check_settlement_accounting_company(self):
@@ -766,6 +821,7 @@ class AmazonInstance(models.Model):
             'amazon_shipping_account_id', 'amazon_tax_account_id',
             'amazon_other_credit_account_id', 'amazon_other_debit_account_id',
             'amazon_suspense_account_id', 'amazon_cod_refund_account_id',
+            'amazon_pending_input_tax_account_id', 'amazon_month_carry_account_id',
         )
         for instance in self:
             if instance.settlement_prices_include_tax:
@@ -784,6 +840,27 @@ class AmazonInstance(models.Model):
                         'accounting strategy. It has no effect under Invoice-Aware '
                         'accounting; disable it or switch strategy before saving.'
                     ))
+            if instance.settlement_fees_include_tax:
+                if not (0.0 < instance.settlement_tax_rate < 100.0):
+                    raise ValidationError(_(
+                        'VAT Rate must be greater than 0 and below 100.'
+                    ))
+                if not instance.amazon_pending_input_tax_account_id:
+                    raise ValidationError(_(
+                        'Pending Input VAT Account is required when "Amazon Fees '
+                        'Include VAT" is enabled.'
+                    ))
+                if instance.settlement_accounting_strategy != 'settlement_based':
+                    raise ValidationError(_(
+                        '"Amazon Fees Include VAT" requires the Settlement-Based '
+                        'accounting strategy.'
+                    ))
+            if instance.amazon_month_carry_account_id and (
+                instance.amazon_month_carry_account_id.account_type == 'asset_cash'
+            ):
+                raise ValidationError(_(
+                    'Month Carry Account cannot be a bank or cash account.'
+                ))
             if (
                 instance.settlement_journal_id
                 and instance.settlement_journal_id.company_id != instance.company_id

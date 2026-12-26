@@ -128,6 +128,7 @@
                             <field name="amazon_referral_fee_account_id"/>
                             <field name="amazon_storage_fee_account_id"/>
                             <field name="amazon_advertising_account_id"/>
+                            <field name="amazon_advertising_partner_id"/>
                             <field name="amazon_refund_fee_account_id"/>
                             <field name="amazon_shipping_service_fee_account_id"/>
                             <field name="amazon_reimbursement_account_id"/>
@@ -135,12 +136,18 @@
                         </group>
                         <group string="VAT (requires accountant confirmation before enabling)">
                             <field name="settlement_prices_include_tax"/>
-                            <field name="settlement_tax_rate" invisible="not settlement_prices_include_tax"/>
+                            <field name="settlement_tax_rate" invisible="not settlement_prices_include_tax and not settlement_fees_include_tax"/>
+                            <field name="settlement_fees_include_tax"/>
+                            <field name="amazon_pending_input_tax_account_id" invisible="not settlement_fees_include_tax"/>
                         </group>
                         <group string="Other Settlement Amounts">
                             <field name="amazon_other_credit_account_id"/>
                             <field name="amazon_other_debit_account_id"/>
                             <field name="amazon_cod_refund_account_id"/>
+                        </group>
+                        <group string="Monthly Entry Split">
+                            <field name="settlement_split_by_month"/>
+                            <field name="amazon_month_carry_account_id" invisible="not settlement_split_by_month"/>
                         </group>
                     </group>
                     <separator string="FBA Stock Structure"

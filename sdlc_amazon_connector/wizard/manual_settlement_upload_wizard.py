@@ -135,7 +135,11 @@ class AmazonManualSettlementUploadWizard(models.TransientModel):
             ('settlement_id', 'in', list(settlement_ids_in_file)),
         ])
         if existing:
-            posted = existing.filtered(lambda s: s.account_move_id.state == 'posted')
+            # Block on ANY posted entry, not only when every one of a
+            # multi-month settlement's entries is posted -- re-importing
+            # would desynchronize whichever entry already is, even if a
+            # later month's is still draft.
+            posted = existing.filtered(lambda s: any(move.state == 'posted' for move in s._all_moves()))
             if posted:
                 raise UserError(_(
                     'Settlement(s) %(ids)s already have a POSTED accounting entry. '

@@ -66,6 +66,9 @@
                     <button name="action_reconcile" type="object" string="Recalculate"
                             class="btn-primary"
                             groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_reclassify_lines" type="object" string="Reclassify Lines"
+                            invisible="account_move_id"
+                            groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_create_accounting_entry" type="object"
                             string="Create Accounting Entry" class="btn-primary"
                             invisible="account_move_id or accounting_state != 'ready'"

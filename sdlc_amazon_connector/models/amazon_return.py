@@ -363,11 +363,17 @@ class AmazonReturnReportLine(models.Model):
             'manual_review_required': bool(issues),
             'review_reason': '\n'.join(issues) or False,
             # Return rows are operational evidence. FBA Inventory reconciliation
-            # remains the sole stock source of truth, preventing double counting.
+            # is the default stock source of truth, preventing double counting;
+            # apply_return() below only moves stock when the instance has
+            # explicitly opted into 'restock_after_audit', and even then only
+            # for a return strictly newer than the last audit/cutover -- it
+            # overwrites this default 'audit_only' with 'moved' itself when so.
             'stock_action_state': 'manual_review' if issues else 'audit_only',
             'state': 'processed',
         }
         self.write(vals)
+        if not issues:
+            self.env['amazon.phase7.stock.service'].apply_return(self)
         if operational == 'manual_review':
             self.env['amazon.smart.alert'].phase7_alert(
                 self.instance_id, 'return:%s' % self.event_key,
