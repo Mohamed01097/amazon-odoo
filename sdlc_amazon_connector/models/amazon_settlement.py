@@ -40,6 +40,14 @@ ACCOUNT_FIELD_BY_CATEGORY = {
     'shipping': 'amazon_shipping_account_id',
     'other_credit': 'amazon_other_credit_account_id',
     'other_debit': 'amazon_other_debit_account_id',
+    # Deliberately no fallback to another Amazon account (contrast with the
+    # fee_category fallback below): the correct destination is an unresolved
+    # accountant decision (AMAZON-DEV-001/AMAZON-AUDIT-003 §5, §11). An empty
+    # amazon_cod_refund_account_id makes _account_for_line return no account
+    # at all, which the existing "No account mapping is configured" check in
+    # action_create_accounting_entry already blocks on -- never silently
+    # posted to sales, other-credit, or suspense.
+    'cod_refund': 'amazon_cod_refund_account_id',
 }
 # Optional, more specific account per fee_category. When the specific field is
 # empty the line falls back to the coarse category mapping above, so existing
@@ -1235,6 +1243,7 @@ class AmazonSettlementReport(models.Model):
             row.get('transaction-type'), row.get('amount-type'),
             row.get('amount-description'), row.get('promotion-id'), amount,
         )
+        is_fee_tax = line_model._is_fee_tax_description(row.get('amount-description'))
         posted_date = self._datetime(row.get('posted-date'))
         posted_datetime = self._datetime(
             row.get('posted-date-time') or row.get('posted-date')
@@ -1267,6 +1276,7 @@ class AmazonSettlementReport(models.Model):
             'promotion_id': row.get('promotion-id') or '',
             'normalized_category': category,
             'fee_category': fee_category,
+            'is_fee_tax': is_fee_tax,
             'source_report_id': report_metadata.get('reportId') or '',
             'source_document_id': report_metadata.get('reportDocumentId') or '',
             'last_seen_sync_token': sync_token,
@@ -1331,6 +1341,7 @@ class AmazonSettlementReportLine(models.Model):
         ('reimbursement', 'Reimbursement'), ('adjustment', 'Adjustment'),
         ('tax', 'Tax'), ('shipping', 'Shipping'),
         ('other_credit', 'Other Credit'), ('other_debit', 'Other Debit'),
+        ('cod_refund', 'COD Fee Refund'),
         ('unknown', 'Unknown'),
     ], default='unknown', required=True, index=True)
     fee_category = fields.Selection([
@@ -1340,8 +1351,18 @@ class AmazonSettlementReportLine(models.Model):
         ('shipping_service', 'Shipping / Service Fee'),
         ('refund_administration', 'Refund Administration Fee'),
         ('advertising', 'Advertising (PPC)'),
+        ('cod_fee', 'COD Fee'),
         ('other_amazon_fee', 'Other Amazon Fee'),
     ], index=True)
+    is_fee_tax = fields.Boolean(
+        'Tax on Fee', index=True,
+        help='Reporting-only label: this fee-category row\'s own Amazon '
+             'description is "Tax on fee". It does not change normalized_'
+             'category, fee_category, or which account the line posts to -- '
+             'those remain exactly what they would have been without this '
+             'label (AMAZON-DEV-001B). Not an indication that the amount is '
+             'recoverable input VAT.',
+    )
 
     amazon_order_record_id = fields.Many2one(
         'amazon.sale.order', string='Amazon Order Record', ondelete='set null',
@@ -1403,6 +1424,49 @@ class AmazonSettlementReportLine(models.Model):
             # charge amount here, not a duplicate order total, so it must be
             # imported and categorized, not skipped as a control row.
             return 'amazon_fee', 'advertising'
+        # AMAZON-DEV-001: these three checks use an EXACT match on the
+        # (whitespace-collapsed, lower-cased) description, never a substring
+        # test -- 'cod' as a substring would also match unrelated real
+        # descriptions (e.g. a SKU or free-text note that happens to contain
+        # "cod"), which the exact-match avoids entirely. They must run before
+        # both the generic fee_evidence block below (every one of these
+        # descriptions also contains or co-occurs with the substring 'fee',
+        # which would otherwise swallow them into a generic fee category)
+        # and the itemprice-to-sale fallback further down.
+        detail_exact = ' '.join(detail.split())
+        if detail_exact == 'cod' and (
+            'itemprice' in amount_group or 'item price' in amount_group
+        ):
+            # Amazon hands back the COD collection fee it once charged --
+            # this is a fee refund, not product-sale revenue, and (per
+            # AMAZON-AUDIT-003/AMAZON-DEV-001) its VAT treatment is an
+            # unresolved accountant decision, not something to assume here.
+            return 'cod_refund', False
+        if detail_exact == 'codfee':
+            # Confirmed distinct from an ordinary FBA fulfillment fee only in
+            # that Amazon reports it under its own description; there is no
+            # verified evidence (AMAZON-AUDIT-003 §6) that it IS an FBA
+            # fulfillment fee, so it gets its own fee_category rather than
+            # being folded into 'fba_fulfillment' -- it still lands on the
+            # existing generic Amazon Fee account via the same unmapped-
+            # fee_category fallback 'other_amazon_fee' already uses, so no
+            # new accounting destination is introduced by this label alone.
+            return 'amazon_fee', 'cod_fee'
+        # AMAZON-DEV-001B: a 'tax on fee' row is deliberately NOT intercepted
+        # here. AMAZON-DEV-001's first attempt returned a fixed ('amazon_fee',
+        # 'fee_tax') for every such row, which silently changed where a
+        # storage-attached "Tax on fee" posts (it used to reach 'fba_fee'/
+        # 'storage' via the amount_group check below) -- an unapproved
+        # accounting-destination change. The row is instead left to fall
+        # through to the SAME fee_evidence logic every other fee row already
+        # uses, so normalized_category/fee_category -- and therefore the
+        # account _account_for_line resolves -- are byte-for-byte whatever
+        # aca3f3b would have produced for this exact (amount_type,
+        # description) pair. The separate, reporting-only "is this a fee-tax
+        # row" label is computed independently by _is_fee_tax_description()
+        # and stored in its own column, never consulted by _account_for_line
+        # or FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY -- so it can never move an
+        # amount to a different account.
         fee_evidence = (
             'fee' in amount_group or 'fee' in detail
             or any(token in detail for token in ('commission', 'referral'))
@@ -1436,6 +1500,19 @@ class AmazonSettlementReportLine(models.Model):
         if 'other' in transaction or 'other' in amount_group:
             return ('other_credit' if amount >= 0 else 'other_debit'), False
         return 'unknown', False
+
+    @api.model
+    def _is_fee_tax_description(self, description):
+        """Reporting-only: True for a row whose own description says it is
+        VAT charged on a fee ('Tax on fee', any case/whitespace variant).
+
+        Deliberately independent of _classify()/_account_for_line() -- this
+        never changes normalized_category, fee_category, or which account a
+        line posts to. It only sets a separate, filterable label so fee-tax
+        amounts stay identifiable in reporting without altering the exact
+        accounting destination aca3f3b already produces for the row (see
+        AMAZON-DEV-001B)."""
+        return ' '.join(str(description or '').strip().lower().split()) == 'tax on fee'
 
     @api.model
     def _order_and_product_values(self, instance, row):

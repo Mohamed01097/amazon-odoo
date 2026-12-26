@@ -668,3 +668,537 @@ class TestOrderImportCutoverSafety(TransactionCase):
         order.invalidate_recordset()
         self.assertEqual(order.state, 'draft')
         self.assertEqual(order.write_date, write_date_before)
+
+
+@tagged('post_install', '-at_install', 'amazon_cod_fee_classification')
+class TestCodAndFeeTaxClassification(TestShippingAndFeeAccounts):
+    """AMAZON-DEV-001: fixes the confirmed defect from AMAZON-AUDIT-003 --
+    a COD-fee-refund row (amount-type=ItemPrice, amount-description=COD) was
+    falling through to the generic ItemPrice-to-sale rule and being counted
+    as ordinary product-sale revenue (and, with a negative/Refund-typed
+    amount, as an ordinary product refund instead). All rows below are
+    SYNTHETIC fixtures built from the documented V2 flat-file column
+    semantics (amount-type/amount-description), not captured real Amazon
+    data -- no sanitized real settlement example containing a COD row was
+    available for this task (see the final report's evidence-gap note).
+    """
+
+    def test_01_defect_reproduction_cod_refund_previously_misclassified(self):
+        """Reproduces, with the classifier in isolation, exactly what a
+        clean checkout of aca3f3b does for these two rows -- confirmed
+        empirically against the actual pre-fix code during this task:
+        ('Order','ItemPrice','COD',+) -> ('sale', False)
+        ('Refund','ItemPrice','COD',-) -> ('refund', False)
+        Both are wrong: a COD-fee refund is neither ordinary sale revenue
+        nor an ordinary product refund. This test documents the FIXED
+        behavior as the permanent regression guard; the pre-fix values are
+        recorded here only as evidence, not re-asserted (asserting them
+        would defeat the point of the fix)."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(classify('Order', 'ItemPrice', 'COD', False, 4.80), ('cod_refund', False))
+        self.assertEqual(classify('Refund', 'ItemPrice', 'COD', False, -4.80), ('cod_refund', False))
+
+    def test_02_cod_fee_classification(self):
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(classify('Order', 'ItemFees', 'CODFee', False, -5.70), ('amazon_fee', 'cod_fee'))
+
+    def test_02b_tax_on_fee_is_not_specially_classified_by_classify(self):
+        """AMAZON-DEV-001B: _classify itself must NOT special-case 'Tax on
+        fee' -- it is left to fall through to the exact same fee_evidence
+        logic every other fee row uses, so the (category, fee_category) it
+        produces, and therefore the account it posts to, is identical to
+        aca3f3b's. See test_11_* for the full baseline-vs-candidate proof
+        across every fee context."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        # Storage context: amount_group itself contains 'storage', which the
+        # ORIGINAL fee_evidence block already checks -- so this one DOES
+        # reach a specific fee_category, same as before this correction.
+        self.assertEqual(
+            classify('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', False, -1.40),
+            ('fba_fee', 'storage'),
+        )
+        # No recognizable fee context in amount_type or description beyond
+        # the word 'fee' itself: falls to the generic bucket, exactly as any
+        # other unrecognized fee description already did before this fix.
+        self.assertEqual(
+            classify('Order', 'ItemFees', 'Tax on fee', False, -0.50),
+            ('amazon_fee', 'other_amazon_fee'),
+        )
+
+    def test_02c_is_fee_tax_description_is_the_separate_reporting_label(self):
+        is_fee_tax = self.env['amazon.settlement.report.line']._is_fee_tax_description
+        self.assertTrue(is_fee_tax('Tax on fee'))
+        self.assertTrue(is_fee_tax('TAX ON FEE'))
+        self.assertTrue(is_fee_tax(' Tax  on   fee '))
+        self.assertFalse(is_fee_tax('Tax'))
+        self.assertFalse(is_fee_tax('Storage Fee'))
+        self.assertFalse(is_fee_tax(''))
+        self.assertFalse(is_fee_tax(False))
+
+    def test_03_case_and_whitespace_variations(self):
+        classify = self.env['amazon.settlement.report.line']._classify
+        for description in ('COD', 'cod', ' Cod ', '  COD  '):
+            self.assertEqual(
+                classify('Order', 'ItemPrice', description, False, 4.80)[0], 'cod_refund',
+                'failed for %r' % description,
+            )
+        for description in ('CODFee', 'codfee', ' CodFee ', 'CODFEE'):
+            self.assertEqual(
+                classify('Order', 'ItemFees', description, False, -5.0)[1], 'cod_fee',
+                'failed for %r' % description,
+            )
+
+    def test_04_ambiguous_cod_descriptions_do_not_trigger_the_new_category(self):
+        """Only an EXACT match on the normalized description triggers the
+        new categories -- a description that merely mentions COD/CODFee
+        alongside other words is not confirmed to BE one of those rows, so
+        it must fall through to whatever it would otherwise classify as,
+        not be silently assumed to be a COD refund/fee."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertNotEqual(
+            classify('Order', 'ItemPrice', 'COD Payment', False, 4.80)[0], 'cod_refund')
+        self.assertNotEqual(
+            classify('Order', 'ItemPrice', 'Cash on Delivery', False, 4.80)[0], 'cod_refund')
+        self.assertNotEqual(
+            classify('Order', 'ItemFees', 'COD Handling Fee', False, -2.0)[1], 'cod_fee')
+
+    def test_05_unrelated_descriptions_containing_similar_substrings_are_unaffected(self):
+        classify = self.env['amazon.settlement.report.line']._classify
+        # 'cod' appears inside 'Encoded'/'Decoder' but these are unrelated rows.
+        self.assertEqual(classify('Order', 'ItemPrice', 'Encoded Item', False, 10.0)[0], 'sale')
+        category, fee_category = classify('Order', 'ItemFees', 'Decoder Fee', False, -2.0)
+        self.assertEqual((category, fee_category), ('amazon_fee', 'other_amazon_fee'))
+
+    def test_06_shipping_refund_classification_is_unchanged_by_this_fix(self):
+        """Compatibility baseline (task-required case): a shipping REFUND
+        currently classifies as 'refund', not 'shipping', because the
+        transaction-level refund check runs before the amount-type shipping
+        check -- this fix does not touch that precedence and must not
+        change it."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Shipping', False, -20.0)[0], 'refund')
+
+    def test_07_existing_fee_categories_are_unaffected(self):
+        """Re-confirms, after this change, the exact fee categories already
+        covered by TestShippingAndFeeAccounts/TestTaxInclusivePrices --
+        guards against this fix's new checks accidentally intercepting any
+        of them (they all contain 'fee' and could in principle have been
+        swallowed by a careless exact-match placement)."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(
+            classify('Order', 'ItemFees', 'Commission', False, -44.25),
+            ('amazon_fee', 'referral_commission'),
+        )
+        self.assertEqual(
+            classify('Order', 'ItemFees', 'FBAPerUnitFulfillmentFee', False, -22.00),
+            ('fba_fee', 'fba_fulfillment'),
+        )
+        self.assertEqual(
+            classify('other-transaction', 'other-transaction', 'Storage Fee', False, -12.40),
+            ('fba_fee', 'storage'),
+        )
+        self.assertEqual(
+            classify('ServiceFee', 'TransactionTotalAmount', 'Cost of Advertising', False, -85.00),
+            ('amazon_fee', 'advertising'),
+        )
+        self.assertEqual(
+            classify('Order', 'ItemFees', 'Refund Administration Fee', False, -3.50),
+            ('amazon_fee', 'refund_administration'),
+        )
+
+    def _cod_rows(self):
+        return [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'ItemPrice', 'COD', 5.00),
+            ('Order', 'ItemFees', 'Commission', -15.00),
+            ('Order', 'ItemFees', 'CODFee', -3.50),
+        ]
+
+    def test_08_missing_cod_account_blocks_accounting_entry_creation(self):
+        """The explicit review/blocking mechanism: no fallback account, no
+        silent posting to Sales/Other Credit/Suspense. The settlement stays
+        importable and reconciled; only accounting-entry creation blocks."""
+        self.rows = self._cod_rows()
+        result = self.env['amazon.settlement.report'].sudo().with_company(self.company).import_flat_file(
+            self.instance, _flat_file('COD-NOACCOUNT-1', self.rows), {'reportId': 'R-COD-NOACCOUNT-1'})
+        settlement = result['settlements']
+        self.assertEqual(settlement.reconciliation_state, 'matched')  # import/reconciliation unaffected
+        from odoo.exceptions import UserError
+        with self.assertRaises(UserError):
+            settlement.sudo().action_create_accounting_entry()
+        self.assertFalse(settlement.account_move_id)
+
+    def test_09_configured_account_excludes_cod_from_sales_revenue(self):
+        cod_account = self.env['account.account'].sudo().with_company(self.company).create({
+            'code': '720031', 'name': 'Patch COD Refund', 'account_type': 'income_other',
+            'company_ids': [Command.set([self.company.id])],
+        })
+        self.instance.write({'amazon_cod_refund_account_id': cod_account.id})
+        self.rows = self._cod_rows()
+        settlement, move = self._import_and_book('COD-POST-1')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720002'], 100.00)   # sales: Principal ONLY, COD excluded
+        self.assertAlmostEqual(totals['720031'], 5.00)     # COD refund lands on its own account
+        # CODFee falls back to the generic fee account alongside Commission
+        # (no specific account configured for it in this test).
+        self.assertAlmostEqual(totals['720004'], -(15.00 + 3.50))
+        self.assertEqual(settlement.gross_sales_amount, 100.00)
+        # Balanced entry, nothing dropped or duplicated.
+        self.assertAlmostEqual(sum(line.debit - line.credit for line in move.line_ids), 0.0)
+        clearing = move.line_ids.filtered(lambda line: line.account_id == self.acc['clearing'])
+        self.assertAlmostEqual(
+            clearing.debit - clearing.credit, settlement.reported_net_amount)
+
+    def test_10_vat_inclusive_prices_do_not_extract_vat_from_cod(self):
+        """COD refunds are excluded from TAX_INCLUSIVE_CATEGORIES: enabling
+        "Amazon Prices Include VAT" must not split or shrink the COD amount,
+        and must not require/consume the COD account for VAT purposes."""
+        cod_account = self.env['account.account'].sudo().with_company(self.company).create({
+            'code': '720032', 'name': 'Patch COD Refund VAT Co', 'account_type': 'income_other',
+            'company_ids': [Command.set([self.company.id])],
+        })
+        self.instance.write({
+            'amazon_cod_refund_account_id': cod_account.id,
+            'settlement_prices_include_tax': True, 'settlement_tax_rate': 14.0,
+        })
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 114.00),
+            ('Order', 'ItemPrice', 'COD', 5.00),
+            ('Order', 'ItemFees', 'Commission', -15.00),
+        ]
+        settlement, move = self._import_and_book('COD-VAT-1')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720002'], 100.00)   # sales net of VAT, as before this fix
+        self.assertAlmostEqual(totals['720010'], 14.00)    # VAT derived only from the sale
+        self.assertAlmostEqual(totals['720032'], 5.00)     # COD refund posted gross, untouched
+        self.assertAlmostEqual(sum(line.debit - line.credit for line in move.line_ids), 0.0)
+
+    def test_11_cross_company_cod_account_is_rejected(self):
+        other_company = self.env['res.company'].sudo().create({'name': 'Other Co COD'})
+        foreign = self.env['account.account'].sudo().with_company(other_company).create({
+            'code': '999902', 'name': 'Foreign COD', 'account_type': 'income_other',
+            'company_ids': [Command.set([other_company.id])],
+        })
+        with self.assertRaises(ValidationError):
+            self.instance.write({'amazon_cod_refund_account_id': foreign.id})
+
+    def test_12_settlement_total_and_clearing_unaffected_by_cod_rows(self):
+        """No amount silently dropped or duplicated: the settlement's own
+        reconciliation total (category-agnostic) and the clearing line both
+        still equal the full reported total, COD included."""
+        cod_account = self.env['account.account'].sudo().with_company(self.company).create({
+            'code': '720033', 'name': 'Patch COD Refund Clearing', 'account_type': 'income_other',
+            'company_ids': [Command.set([self.company.id])],
+        })
+        self.instance.write({'amazon_cod_refund_account_id': cod_account.id})
+        self.rows = self._cod_rows()
+        expected_total = sum(row[3] for row in self.rows)
+        settlement, move = self._import_and_book('COD-CLEARING-1')
+        self.assertAlmostEqual(settlement.calculated_net_amount, expected_total)
+        self.assertEqual(settlement.reconciliation_state, 'matched')
+        clearing = move.line_ids.filtered(lambda line: line.account_id == self.acc['clearing'])
+        self.assertAlmostEqual(clearing.debit - clearing.credit, settlement.reported_net_amount)
+
+    def test_13_fee_tax_is_included_in_the_existing_amazon_fee_amount_aggregate(self):
+        """No new aggregate field was introduced and none was needed: a
+        'Tax on fee' row still lands under normalized_category in
+        ('amazon_fee', 'fba_fee') -- exactly as aca3f3b already did, since
+        this correction does not change that classification at all -- so
+        the existing, unmodified amazon_fee_amount compute already includes
+        it. The is_fee_tax reporting label is independently True without
+        affecting this total."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'ItemFees', 'Commission', -15.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        result = self.env['amazon.settlement.report'].sudo().with_company(self.company).import_flat_file(
+            self.instance, _flat_file('COD-AGG-1', self.rows), {'reportId': 'R-COD-AGG-1'})
+        settlement = result['settlements']
+        self.assertAlmostEqual(settlement.amazon_fee_amount, -(15.00 + 1.40))
+        tax_line = settlement.line_ids.filtered(lambda line: line.amount_description == 'Tax on fee')
+        self.assertEqual(tax_line.normalized_category, 'fba_fee')
+        self.assertEqual(tax_line.fee_category, 'storage')
+        self.assertTrue(tax_line.is_fee_tax)
+
+    def test_14_no_automatic_reclassification_of_an_existing_line(self):
+        """A line already classified under the OLD (pre-fix) rule -- as
+        would exist on a settlement imported before this change -- must not
+        be silently rewritten merely by this code existing. Reclassification
+        only ever happens through an explicit, separate action (none is
+        implemented in this phase); nothing here does it implicitly."""
+        settlement = self.env['amazon.settlement.report'].sudo().create({
+            'instance_id': self.instance.id, 'settlement_id': 'COD-HISTORICAL-1',
+            'settlement_start_date': fields.Datetime.from_string('2026-01-01 00:00:00'),
+            'settlement_end_date': fields.Datetime.from_string('2026-01-04 23:59:59'),
+            'deposit_date': fields.Datetime.from_string('2026-01-05 00:00:00'),
+            'currency_id': self.company.currency_id.id, 'currency_code': self.company.currency_id.name,
+            'reported_net_amount': 5.00, 'state': 'imported',
+        })
+        historical_line = self.env['amazon.settlement.report.line'].sudo().create({
+            'report_id': settlement.id, 'line_key': 'HISTORICAL-COD-LINE-1',
+            'transaction_type': 'Order', 'amazon_transaction_type_raw': 'Order',
+            'amazon_amount_type_raw': 'ItemPrice', 'amount_description': 'COD',
+            'amount': 5.00, 'currency_id': self.company.currency_id.id,
+            'currency_code': self.company.currency_id.name,
+            'normalized_category': 'sale',  # the old, now-known-wrong classification
+        })
+        settlement.invalidate_recordset()
+        self.assertEqual(historical_line.normalized_category, 'sale')
+
+
+def _baseline_classify(transaction_type, amount_type, description, promotion_id, amount):
+    """Verbatim transcription of amazon.settlement.report.line._classify as
+    it existed at production commit aca3f3b (before AMAZON-DEV-001 and this
+    correction) -- captured via `git show aca3f3b:.../amazon_settlement.py`
+    during AMAZON-DEV-001B. Used only as a comparison baseline in
+    TestFeeTaxAccountRoutingCorrection; never imported from or called by
+    production code."""
+    transaction = str(transaction_type or '').strip().lower()
+    amount_group = str(amount_type or '').strip().lower()
+    detail = str(description or '').strip().lower()
+    text = ' '.join((transaction, amount_group, detail))
+
+    if 'reimburse' in text:
+        return 'reimbursement', False
+    if 'seller reward' in text:
+        return ('other_credit' if amount >= 0 else 'other_debit'), False
+    if promotion_id or 'promotion' in amount_group or 'promotion' in detail:
+        return 'promotion', False
+    if 'adjust' in transaction or 'adjust' in amount_group:
+        return 'adjustment', False
+    if 'advertis' in text:
+        return 'amazon_fee', 'advertising'
+    fee_evidence = (
+        'fee' in amount_group or 'fee' in detail
+        or any(token in detail for token in ('commission', 'referral'))
+    )
+    if fee_evidence:
+        if any(token in detail for token in ('commission', 'referral')):
+            fee_category = 'referral_commission'
+        elif 'storage' in detail or 'storage' in amount_group:
+            fee_category = 'storage'
+        elif 'refund' in detail:
+            fee_category = 'refund_administration'
+        elif any(token in detail for token in ('fba', 'fulfillment')):
+            fee_category = 'fba_fulfillment'
+        elif any(token in detail for token in ('shipping', 'service')):
+            fee_category = 'shipping_service'
+        else:
+            fee_category = 'other_amazon_fee'
+        category = 'fba_fee' if fee_category in ('fba_fulfillment', 'storage') else 'amazon_fee'
+        return category, fee_category
+    if 'refund' in transaction:
+        return 'refund', False
+    if 'tax' in amount_group or 'tax' in detail:
+        return 'tax', False
+    if 'shipping' in amount_group or 'shipping' in detail:
+        return 'shipping', False
+    if any(token in amount_group for token in ('itemprice', 'item price', 'principal')):
+        return 'sale', False
+    if 'other' in transaction or 'other' in amount_group:
+        return ('other_credit' if amount >= 0 else 'other_debit'), False
+    return 'unknown', False
+
+
+@tagged('post_install', '-at_install', 'amazon_fee_tax_routing_correction')
+class TestFeeTaxAccountRoutingCorrection(TestShippingAndFeeAccounts):
+    """AMAZON-DEV-001B: proves that a 'Tax on fee' row's classification --
+    and therefore the account _account_for_line resolves for it -- is
+    byte-for-byte identical to what production commit aca3f3b produced,
+    across every fee context the task asked to cover. The only change is
+    the separate, reporting-only is_fee_tax label, asserted independently.
+    """
+
+    # (transaction_type, amount_type, description) for every required context.
+    CONTEXTS = {
+        'storage': ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee'),
+        'fulfillment': ('Order', 'FBAPerUnitFulfillmentFee', 'Tax on fee'),
+        'referral_commission': ('Order', 'Commission', 'Tax on fee'),
+        'advertising': ('ServiceFee', 'Cost of Advertising', 'Tax on fee'),
+        'refund_administration': ('Order', 'Refund Administration Fee', 'Tax on fee'),
+        'shipping_service': ('ServiceFee', 'Shipping Label Fee', 'Tax on fee'),
+        'generic': ('Order', 'ItemFees', 'Tax on fee'),
+        'ambiguous': ('other-transaction', 'other-transaction', 'Tax on fee'),
+    }
+
+    def test_01_baseline_vs_candidate_classification_matches_for_every_context(self):
+        """Items 1, 3-9: storage, fulfillment, referral, advertising,
+        refund-administration, shipping-service, generic and ambiguous fee
+        contexts all classify identically to aca3f3b. This is an EMPIRICAL
+        comparison against the actual baseline code, not a hand-computed
+        expectation."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        for label, (transaction, amount_type, description) in self.CONTEXTS.items():
+            baseline = _baseline_classify(transaction, amount_type, description, False, -1.40)
+            candidate = classify(transaction, amount_type, description, False, -1.40)
+            self.assertEqual(candidate, baseline, 'mismatch for context %r' % label)
+
+    def test_02_tax_on_storage_fee_with_specific_storage_account_configured(self):
+        """Item 1: a specific storage account, once configured, is used --
+        exactly as it already was before this correction existed."""
+        self.instance.write({'amazon_storage_fee_account_id': self.acc['storage'].id})
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Base fee', -10.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-STORAGE-SPECIFIC')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720022'], -(10.00 + 1.40))  # storage account, both lines
+        self.assertNotIn('720005', totals)  # generic FBA fee account unused
+
+    def test_03_tax_on_storage_fee_using_the_existing_fallback_account(self):
+        """Item 2: with no specific storage account configured, the tax
+        line falls back to amazon_fba_fee_account_id -- the SAME fallback
+        every other storage line already uses, not a new one."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Base fee', -10.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-STORAGE-FALLBACK')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720005'], -(10.00 + 1.40))  # generic FBA fee account
+
+    def test_04_tax_on_fulfillment_fee_context(self):
+        """Item 3: the fba/fulfillment check (like commission/referral/
+        refund/shipping/service, and unlike storage) only ever looks at the
+        row's OWN description, never amount_type -- confirmed empirically
+        via _baseline_classify in test_01. A Tax-on-fee row's own detail is
+        always literally 'tax on fee', which contains none of those tokens,
+        so it lands generic regardless of what fee it is textually
+        associated with; the real FBAPerUnitFulfillmentFee base line
+        (description carries the fee name, matching this file's own
+        established fixture convention, e.g. test_03's rows) still correctly
+        reaches the FBA fee account, proving the two lines are independent,
+        not that the tax line somehow inherits its neighbor's category."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'ItemFees', 'FBAPerUnitFulfillmentFee', -10.00),
+            ('Order', 'ItemFees', 'Tax on fee', -0.80),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-FULFILL')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720005'], -10.00)  # base fulfillment fee: FBA fee account
+        self.assertAlmostEqual(totals['720004'], -0.80)   # tax-on-fee: generic fee account
+
+    def test_05_tax_on_referral_commission_context(self):
+        """Item 4."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'Commission', 'Tax on fee', -0.60),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-REFERRAL')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720004'], -0.60)  # generic fee account, per test_01
+
+    def test_06_tax_on_advertising_fee_context(self):
+        """Item 5: 'advertis' is matched against transaction+amount_group+
+        detail combined, so an advertising-context amount_type routes a
+        Tax-on-fee row the same way aca3f3b already routed ANY advertising
+        line -- to the advertising fee_category, not a generic bucket."""
+        self.instance.write({'amazon_advertising_account_id': self.acc['advertising'].id})
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('ServiceFee', 'Cost of Advertising', 'Tax on fee', -0.90),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-ADVERTISING')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720023'], -0.90)
+
+    def test_07_tax_on_refund_administration_fee_context(self):
+        """Item 6."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'Refund Administration Fee', 'Tax on fee', -0.30),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-REFUNDADMIN')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720004'], -0.30)  # generic, per test_01
+
+    def test_08_tax_on_shipping_service_fee_context(self):
+        """Item 7."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('ServiceFee', 'Shipping Label Fee', 'Tax on fee', -0.40),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-SHIPSERVICE')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720004'], -0.40)  # generic, per test_01
+
+    def test_09_tax_on_generic_amazon_fee_context(self):
+        """Item 8."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'ItemFees', 'Tax on fee', -0.20),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-GENERIC')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720004'], -0.20)
+
+    def test_10_ambiguous_fee_tax_context_falls_back_safely(self):
+        """Item 9: no recognizable fee signal anywhere except the word
+        'fee' itself -- falls to the generic bucket, same as aca3f3b,
+        never raises and never guesses a specific destination."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(
+            classify('other-transaction', 'other-transaction', 'Tax on fee', False, -0.10),
+            ('amazon_fee', 'other_amazon_fee'),
+        )
+
+    def test_11_positive_and_negative_fee_tax_amounts(self):
+        """Item 10: classification does not depend on sign; is_fee_tax is
+        equally correct either way."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        is_fee_tax = self.env['amazon.settlement.report.line']._is_fee_tax_description
+        for amount in (-1.40, 1.40):
+            self.assertEqual(
+                classify('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', False, amount),
+                ('fba_fee', 'storage'),
+            )
+            self.assertTrue(is_fee_tax('Tax on fee'))
+
+    def test_12_reporting_aggregate_amazon_fee_amount_unaffected(self):
+        """Item 12: total fees remain consistent with the original
+        settlement -- no amount disappears, none is counted twice."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('Order', 'ItemFees', 'Commission', -15.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Base fee', -10.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        result = self.env['amazon.settlement.report'].sudo().with_company(self.company).import_flat_file(
+            self.instance, _flat_file('FEETAX-AGG', self.rows), {'reportId': 'R-FEETAX-AGG'})
+        settlement = result['settlements']
+        self.assertAlmostEqual(settlement.amazon_fee_amount, -(15.00 + 10.00 + 1.40))
+        self.assertAlmostEqual(settlement.calculated_net_amount, sum(row[3] for row in self.rows))
+
+    def test_13_balanced_journal_entry_and_unchanged_clearing_total(self):
+        """Item 13."""
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 100.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Base fee', -10.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        settlement, move = self._import_and_book('FEETAX-BALANCE')
+        self.assertAlmostEqual(sum(line.debit - line.credit for line in move.line_ids), 0.0)
+        clearing = move.line_ids.filtered(lambda line: line.account_id == self.acc['clearing'])
+        self.assertAlmostEqual(clearing.debit - clearing.credit, settlement.reported_net_amount)
+
+    def test_14_existing_vat_inclusive_behavior_is_unaffected(self):
+        """Item 16: fee-tax rows are not in TAX_INCLUSIVE_CATEGORIES either
+        way (they are amazon_fee/fba_fee, never sale/refund/promotion/
+        shipping), so enabling "Amazon Prices Include VAT" changes nothing
+        about how they post."""
+        self.instance.write({'settlement_prices_include_tax': True, 'settlement_tax_rate': 14.0})
+        self.rows = [
+            ('Order', 'ItemPrice', 'Principal', 114.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Base fee', -10.00),
+            ('FBAFees', 'FBA Inventory Storage Fee', 'Tax on fee', -1.40),
+        ]
+        _settlement, move = self._import_and_book('FEETAX-VAT')
+        totals = self._amount_by_account(move)
+        self.assertAlmostEqual(totals['720002'], 100.00)  # sale still split net of VAT
+        self.assertAlmostEqual(totals['720010'], 14.00)   # VAT derived only from the sale
+        self.assertAlmostEqual(totals['720005'], -(10.00 + 1.40))  # fee lines posted gross

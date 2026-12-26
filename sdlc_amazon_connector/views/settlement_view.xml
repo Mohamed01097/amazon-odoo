@@ -222,6 +222,8 @@
                 <field name="reimbursement_id"/>
                 <group>
                     <filter name="group_category" string="Category" context="{'group_by': 'normalized_category'}"/>
+                    <filter name="group_fee_category" string="Fee Category" context="{'group_by': 'fee_category'}"/>
+                    <filter name="filter_fee_tax" string="Tax on Fee" domain="[('is_fee_tax', '=', True)]"/>
                     <filter name="group_order" string="Amazon Order" context="{'group_by': 'amazon_order_id'}"/>
                     <filter name="group_description" string="Amount Description" context="{'group_by': 'amount_description'}"/>
                     <filter name="group_settlement" string="Settlement" context="{'group_by': 'report_id'}"/>
@@ -247,6 +249,7 @@
                 <field name="currency_code"/>
                 <field name="normalized_category" widget="badge"/>
                 <field name="fee_category" optional="hide"/>
+                <field name="is_fee_tax" optional="hide"/>
                 <field name="reimbursement_id" optional="hide"/>
                 <field name="order_link_state" optional="hide"/>
             </list>
@@ -271,6 +274,7 @@
                             <field name="currency_id"/>
                             <field name="normalized_category"/>
                             <field name="fee_category"/>
+                            <field name="is_fee_tax"/>
                         </group>
                         <group string="Identifiers">
                             <field name="amazon_order_id"/>
