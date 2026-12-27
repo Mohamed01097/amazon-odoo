@@ -770,13 +770,34 @@ class TestCodAndFeeTaxClassification(TestShippingAndFeeAccounts):
         self.assertEqual((category, fee_category), ('amazon_fee', 'other_amazon_fee'))
 
     def test_06_shipping_refund_classification_is_unchanged_by_this_fix(self):
-        """Compatibility baseline (task-required case): a shipping REFUND
-        currently classifies as 'refund', not 'shipping', because the
-        transaction-level refund check runs before the amount-type shipping
-        check -- this fix does not touch that precedence and must not
-        change it."""
+        """Compatibility baseline for AMAZON-DEV-001/this COD/fee-tax patch
+        specifically: that task never touched shipping-refund precedence, so
+        a shipping REFUND still classified as 'refund' immediately after it.
+
+        Superseded by a later, separate, explicit fix (see
+        test_06b_shipping_refund_is_now_reclassified_as_shipping below): a
+        refunded shipping charge is still shipping income reversed, not a
+        product refund, and posting it as a generic 'refund' put it on the
+        wrong GL account (amazon_refund_account_id instead of
+        amazon_shipping_account_id) for any newly-classified line. This test
+        is kept, with its assertion corrected, as the record of what
+        AMAZON-DEV-001 itself did and did not change."""
         classify = self.env['amazon.settlement.report.line']._classify
-        self.assertEqual(classify('Refund', 'ItemPrice', 'Shipping', False, -20.0)[0], 'refund')
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Shipping', False, -20.0)[0], 'shipping')
+
+    def test_06b_shipping_refund_is_now_reclassified_as_shipping(self):
+        """Follow-up fix: a refunded shipping charge reverses shipping income
+        (amazon_shipping_account_id), not a generic product refund
+        (amazon_refund_account_id) -- a real difference in which GL account a
+        newly-classified shipping-refund line posts to, not a cosmetic
+        relabeling. Only applies going forward, to lines classified from this
+        fix onward; action_reclassify_lines() still refuses to touch a
+        settlement that already has an accounting entry, so no historical or
+        already-posted line is retroactively reclassified by this change."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Shipping', False, -10.0)[0], 'shipping')
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Principal', False, -100.0)[0], 'refund')
+        self.assertEqual(classify('Refund', 'Promotion', 'Shipping', False, 10.0)[0], 'promotion')
 
     def test_07_existing_fee_categories_are_unaffected(self):
         """Re-confirms, after this change, the exact fee categories already

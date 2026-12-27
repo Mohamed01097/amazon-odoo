@@ -259,6 +259,15 @@ class TestTransactionDate(TestShippingAndFeeAccounts):
         settlement.invalidate_recordset()
         self.assertTrue(settlement._moves_all_posted())
 
+    def test_11_refund_shipping_is_shipping(self):
+        """A refunded shipping charge reverses shipping income, not a generic
+        product refund -- 'refund' in transaction-type must not shadow the
+        shipping-specific classification the way it previously did."""
+        classify = self.env['amazon.settlement.report.line']._classify
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Shipping', False, -10.0)[0], 'shipping')
+        self.assertEqual(classify('Refund', 'ItemPrice', 'Principal', False, -100.0)[0], 'refund')
+        self.assertEqual(classify('Refund', 'Promotion', 'Shipping', False, 10.0)[0], 'promotion')
+
 
 @tagged('post_install', '-at_install', 'amazon_transaction_date_ambiguity')
 class TestTransactionDateAmbiguity(TestShippingAndFeeAccounts):

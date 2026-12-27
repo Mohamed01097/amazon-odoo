@@ -1847,6 +1847,12 @@ class AmazonSettlementReportLine(models.Model):
             category = 'fba_fee' if fee_category in ('fba_fulfillment', 'storage') else 'amazon_fee'
             return category, fee_category
         if 'refund' in transaction:
+            # The shipping charged to the customer and given back is still shipping
+            # income (reversed), not a product refund.
+            if detail == 'shipping' and any(
+                token in amount_group for token in ('itemprice', 'item price')
+            ):
+                return 'shipping', False
             return 'refund', False
         if 'tax' in amount_group or 'tax' in detail:
             return 'tax', False
