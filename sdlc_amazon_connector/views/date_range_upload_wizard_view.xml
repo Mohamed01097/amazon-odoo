@@ -1,0 +1,20 @@
+<odoo>
+    <record id="amazon_date_range_upload_wizard_form" model="ir.ui.view">
+        <field name="name">amazon.date.range.upload.wizard.form</field>
+        <field name="model">amazon.date.range.upload.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Upload Date Range Report">
+                <group>
+                    <field name="instance_id" readonly="1"/>
+                    <field name="file" filename="filename" invisible="result_note"/>
+                    <field name="filename" invisible="1"/>
+                    <field name="result_note" invisible="not result_note" nolabel="0"/>
+                </group>
+                <footer>
+                    <button name="action_import" type="object" string="Import" class="btn-primary" invisible="result_note"/>
+                    <button string="Close" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>

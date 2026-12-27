@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
@@ -408,6 +408,34 @@ class AmazonSettlementReport(models.Model):
         moves = self._all_moves()
         return bool(moves) and all(move.state == 'posted' for move in moves)
 
+    def _pre_cutoff_lines(self):
+        """Active lines whose applicable transaction day (Cairo) is before the
+        Settlement Accounting Cut-Off.
+
+        Only meaningful with "Account by Amazon Transaction Date" enabled. Their
+        money is treated as already inside the company's opening balance on the
+        Clearing account (an explicit, reviewable accounting prerequisite -- this
+        never assumes that on its own), so it is not booked again as current-period
+        revenue/expense; a separate entry closes exactly this amount against the
+        Clearing account instead. The Cut-Off used here is always
+        settlement_accounting_cutoff_date -- never order_import_cutover_at,
+        fba_sale_stock_cutover_at, or any inventory-audit timestamp.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        empty = self.env['amazon.settlement.report.line']
+        cutoff = instance.settlement_accounting_cutoff_date
+        if not instance.settlement_use_transaction_date or not cutoff:
+            return empty
+        tz = ZoneInfo(self.company_id.partner_id.tz or 'Africa/Cairo')
+
+        def is_before(line):
+            stamp = line._accounting_stamp()
+            if not stamp:
+                return False
+            return stamp.replace(tzinfo=timezone.utc).astimezone(tz).date() < cutoff
+        return self.line_ids.filtered('active').filtered(is_before)
+
     def action_view_accounting_entry(self):
         self.ensure_one()
         if not self.account_move_id:
@@ -575,6 +603,18 @@ class AmazonSettlementReport(models.Model):
             errors.append(_('The settlement has no deposit date or settlement end date.'))
         if not instance.settlement_accounting_cutoff_date:
             errors.append(_('Settlement Accounting Cut-Off is not configured.'))
+        elif instance.settlement_use_transaction_date:
+            if self.currency_id != company.currency_id:
+                errors.append(_(
+                    'Accounting by transaction date supports company-currency settlements only.'
+                ))
+            elif lines and not (lines - self._pre_cutoff_lines()):
+                errors.append(_(
+                    'Every line of this settlement is dated before the accounting cut-off '
+                    '%(cutoff)s; its money is already in the opening balance and there is '
+                    'nothing left to book as a current-period entry.',
+                    cutoff=instance.settlement_accounting_cutoff_date,
+                ))
         elif self.deposit_date and self.deposit_date.date() < instance.settlement_accounting_cutoff_date:
             errors.append(_(
                 'Settlement deposit date %(date)s is before the configured accounting cut-off %(cutoff)s.',
@@ -595,12 +635,23 @@ class AmazonSettlementReport(models.Model):
         elif clearing.account_type == 'asset_cash':
             errors.append(_('Amazon Clearing Account cannot be a bank or cash account.'))
 
-        if instance.settlement_split_by_month and (self.deposit_date or self.settlement_end_date):
-            default_day = (self.deposit_date or self.settlement_end_date).date()
-            if len(self._accounting_month_groups(default_day)) > 1 and not instance.amazon_month_carry_account_id:
+        if instance.settlement_use_transaction_date:
+            undated = lines.filtered(lambda l: l._needs_transaction_date() and not l.transaction_date)
+            if undated:
                 errors.append(_(
-                    'This settlement spans more than one calendar month; configure the Month '
-                    'Carry Account to split its entries by month.'
+                    '%(count)s order/refund line(s) have no verified transaction date (e.g. order '
+                    '%(order)s). Upload the Date Range report that covers this settlement before '
+                    'creating the accounting entry -- this never falls back to the Posted/release date.',
+                    count=len(undated), order=undated[:1].amazon_order_id or undated[:1].order_id_ref,
+                ))
+
+        pre_lines = self._pre_cutoff_lines()
+        if (instance.settlement_split_by_month or pre_lines) and (self.deposit_date or self.settlement_end_date):
+            default_day = (self.deposit_date or self.settlement_end_date).date()
+            if (len(self._accounting_month_groups(default_day)) > 1 or pre_lines) and not instance.amazon_month_carry_account_id:
+                errors.append(_(
+                    'This settlement spans more than one calendar month, or has a pre-Cut-Off '
+                    'opening-balance portion to close; configure the Month Carry Account first.'
                 ))
 
         for line in lines:
@@ -846,13 +897,13 @@ class AmazonSettlementReport(models.Model):
         correct VAT period for that group's lines.
         """
         self.ensure_one()
-        lines = self.line_ids.filtered('active')
+        lines = self.line_ids.filtered('active') - self._pre_cutoff_lines()
         if not self.instance_id.settlement_split_by_month:
             return [(default_date, lines)]
         tz = ZoneInfo(self.company_id.partner_id.tz or 'Africa/Cairo')
         buckets = defaultdict(list)
         for line in lines:
-            stamp = line.posted_date_time or line.posted_date
+            stamp = line._accounting_stamp()
             local_day = (
                 stamp.replace(tzinfo=timezone.utc).astimezone(tz).date() if stamp else default_date
             )
@@ -904,7 +955,15 @@ class AmazonSettlementReport(models.Model):
         component_balance = sum(
             values['debit'] - values['credit'] for values in component_values
         )
-        clearing_balance = -component_balance
+        # Money dated before the Cut-Off is treated as already inside the
+        # company's opening balance on the Clearing account (an explicit,
+        # reviewable prerequisite -- never assumed true on its own; see
+        # _pre_cutoff_lines' own docstring). It is excluded from this
+        # settlement's current-period Clearing movement and closed separately,
+        # below, by its own entry against the Month Carry Account.
+        pre_lines = self._pre_cutoff_lines()
+        pre_balance = company_currency.round(sum(pre_lines.mapped('amount'))) if pre_lines else 0.0
+        clearing_balance = -component_balance + pre_balance
         clearing_values = {
             'name': _('Amazon Settlement %(settlement)s | Amazon Clearing',
                       settlement=self.settlement_id),
@@ -920,6 +979,14 @@ class AmazonSettlementReport(models.Model):
 
         total_debit = sum(values['debit'] for values in component_values) + clearing_values['debit']
         total_credit = sum(values['credit'] for values in component_values) + clearing_values['credit']
+        # The pre-Cut-Off portion of the Clearing line above is offset by the
+        # separate opening-closing entry created further down, not by anything
+        # in this total -- subtract it here so this balance check (and the
+        # payout-match checks right after) still compare against exactly this
+        # settlement's own current-period entry, unaffected by the opening-
+        # balance treatment.
+        total_debit -= max(pre_balance, 0.0)
+        total_credit -= max(-pre_balance, 0.0)
         if company_currency.compare_amounts(total_debit, total_credit) != 0:
             raise UserError(_(
                 'Settlement entry is not balanced. Debit: %(debit)s; Credit: %(credit)s.',
@@ -953,7 +1020,7 @@ class AmazonSettlementReport(models.Model):
             'amazon_instance_id': self.instance_id.id,
             'amazon_settlement_id': self.id,
         }
-        if len(group_values) <= 1:
+        if len(group_values) <= 1 and not pre_balance:
             single_date = group_values[0][0] if group_values else move_date
             move = Move.create(dict(
                 base_vals, date=single_date,
@@ -1001,12 +1068,35 @@ class AmazonSettlementReport(models.Model):
 
             moves = Move.browse()
             move = Move.browse()
+            if pre_balance:
+                # Money dated before the Cut-Off already sits in the company's
+                # opening balance on Clearing: close exactly that amount here,
+                # through the carry account, in its own entry dated one day
+                # before the Cut-Off -- never on the settlement's own date, so
+                # it is clearly a prior-period adjustment, not current-period
+                # revenue/expense recognition.
+                clearing_id = self.instance_id.amazon_clearing_account_id.id
+                moves |= Move.create(dict(
+                    base_vals,
+                    date=self.instance_id.settlement_accounting_cutoff_date - timedelta(days=1),
+                    ref=_('Amazon Settlement %s (closes opening balance)', self.settlement_id),
+                    line_ids=[
+                        carry_line(_('Closes opening balance'), pre_balance, pre_balance),
+                        Command.create({
+                            'name': _('Amazon Settlement %(settlement)s | Opening Clearing',
+                                      settlement=self.settlement_id),
+                            'account_id': clearing_id,
+                            'debit': max(-pre_balance, 0.0), 'credit': max(pre_balance, 0.0),
+                        }),
+                    ],
+                ))
             for index, (group_date, values_list) in enumerate(group_values):
                 lines = [Command.create(values) for values in values_list]
                 if index == last:
                     lines.append(Command.create(clearing_values))
                     lines.append(carry_line(
-                        _('Month Carry'), sum(balances[:last]), sum(currencies[:last])))
+                        _('Month Carry'), sum(balances[:last]) - pre_balance,
+                        sum(currencies[:last]) - pre_balance))
                 else:
                     lines.append(carry_line(
                         _('Month Carry'), -balances[index], -currencies[index]))
@@ -1519,6 +1609,47 @@ class AmazonSettlementReportLine(models.Model):
     _order = 'posted_date_time, id'
     _check_company_auto = True
 
+    def _needs_transaction_date(self):
+        """True for an Order/Refund line that carries an Amazon order reference --
+        the only lines "Account by Amazon Transaction Date" ever re-dates. Fees,
+        reimbursements, advertising, and every other category keep their existing
+        Posted Date treatment regardless of this setting (per the approved V7
+        rule -- the feature never silently reaches beyond Order/Refund)."""
+        self.ensure_one()
+        return bool(self.amazon_order_id or self.order_id_ref) and (
+            (self.transaction_type or '').strip().lower() in ('order', 'refund')
+        )
+
+    def _accounting_stamp(self):
+        """Datetime (UTC, naive) that decides this line's accounting month and
+        its side of the Cut-Off.
+
+        Only an Order/Refund line, and only when the instance has "Account by
+        Amazon Transaction Date" enabled, ever uses transaction_date here --
+        every other line (and every line when the feature is disabled) keeps
+        using the settlement file's own Posted Date, exactly as before this
+        feature existed.
+        """
+        self.ensure_one()
+        if self.instance_id.settlement_use_transaction_date and self._needs_transaction_date():
+            return self.transaction_date
+        return self.posted_date_time or self.posted_date
+
+    def write(self, vals):
+        # transaction_date decides accounting month and Cut-Off side -- the same
+        # class of risk as the opening-balance/settlement-accounting fields
+        # elsewhere in this module. Only a genuine server-side .sudo() call (the
+        # Upload Date Range Report wizard's own internal write) may set it; a
+        # direct RPC write, even from an Amazon Manager, is refused. This can
+        # never be bypassed by a context flag -- self.env.su is only ever true
+        # via the standard, non-bypassable .sudo() pattern.
+        if 'transaction_date' in vals and not self.env.su:
+            raise AccessError(_(
+                'Transaction Date can only be set by the Upload Date Range Report wizard, '
+                'never written directly.'
+            ))
+        return super().write(vals)
+
     report_id = fields.Many2one(
         'amazon.settlement.report', required=True, ondelete='cascade',
         index=True, check_company=True,
@@ -1550,6 +1681,13 @@ class AmazonSettlementReportLine(models.Model):
     fulfillment_id = fields.Char(index=True)
     posted_date = fields.Datetime(index=True)
     posted_date_time = fields.Datetime(index=True)
+    transaction_date = fields.Datetime(
+        index=True, copy=False,
+        help='Real transaction date (UTC) from an uploaded Amazon Date Range report -- the '
+             'settlement file itself only carries the later release date. Set only through '
+             'the Upload Date Range Report wizard (see write() below); never settable by a '
+             'direct RPC write.',
+    )
     order_item_id = fields.Char('Amazon Order Item Code', index=True)
     merchant_order_item_id = fields.Char(index=True)
     merchant_adjustment_item_id = fields.Char(index=True)

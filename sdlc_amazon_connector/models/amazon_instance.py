@@ -95,7 +95,7 @@ SETTLEMENT_ACCOUNTING_FIELDS = {
     'amazon_cod_refund_account_id',
     'amazon_pending_input_tax_account_id', 'amazon_month_carry_account_id',
     'settlement_fees_include_tax', 'settlement_split_by_month',
-    'amazon_advertising_partner_id',
+    'amazon_advertising_partner_id', 'settlement_use_transaction_date',
 }
 
 
@@ -479,6 +479,21 @@ class AmazonInstance(models.Model):
         help='Required when "Amazon Fees Include VAT" is enabled. Holds VAT split out '
              'of fee amounts until the corresponding Amazon fee e-invoice arrives.',
     )
+    settlement_use_transaction_date = fields.Boolean(
+        string='Account by Amazon Transaction Date',
+        help='Enable only after accountant confirmation. Amazon releases money days after the sale; '
+             'the settlement file\'s Posted Date is that later release date, not the sale date. When '
+             'enabled, Order and Refund lines are dated by their real transaction date instead (from '
+             'the uploaded Date Range report) -- that date decides the accounting month and whether '
+             'the line falls before the Settlement Accounting Cut-Off. A line dated before the '
+             'Cut-Off is not booked as current-period revenue/expense -- its money is treated as '
+             'already inside the company\'s opening balance on the Clearing account, and closed '
+             'against it by a separate entry dated the day before the Cut-Off. An Order/Refund line '
+             'with no transaction date blocks entry creation entirely (never silently falls back to '
+             'the release date). Supports company-currency settlements only. Requires the Month '
+             'Carry Account. Independent of Order Import Cutover, FBA Sale Stock Cutover, and '
+             'inventory audit timestamps -- this uses only the Settlement Accounting Cut-Off.',
+    )
     settlement_split_by_month = fields.Boolean(
         string='Split Entries by Month',
         help='Create one accounting entry per Cairo calendar month covered by a '
@@ -807,7 +822,8 @@ class AmazonInstance(models.Model):
         'amazon_pending_input_tax_account_id', 'amazon_month_carry_account_id',
         'settlement_prices_include_tax', 'settlement_tax_rate',
         'settlement_fees_include_tax', 'settlement_split_by_month',
-        'settlement_accounting_strategy',
+        'settlement_use_transaction_date', 'settlement_accounting_strategy',
+        'settlement_accounting_cutoff_date',
     )
     def _check_settlement_accounting_company(self):
         account_fields = (
@@ -861,6 +877,23 @@ class AmazonInstance(models.Model):
                 raise ValidationError(_(
                     'Month Carry Account cannot be a bank or cash account.'
                 ))
+            if instance.settlement_use_transaction_date:
+                if not instance.amazon_month_carry_account_id:
+                    raise ValidationError(_(
+                        '"Account by Amazon Transaction Date" requires the Month Carry Account '
+                        '(a pre-Cut-Off transaction always needs a separate opening-closing entry, '
+                        'balanced through that account).'
+                    ))
+                if not instance.settlement_accounting_cutoff_date:
+                    raise ValidationError(_(
+                        '"Account by Amazon Transaction Date" requires Settlement Accounting '
+                        'Cut-Off to be configured.'
+                    ))
+                if instance.settlement_accounting_strategy != 'settlement_based':
+                    raise ValidationError(_(
+                        '"Account by Amazon Transaction Date" requires the Settlement-Based '
+                        'accounting strategy.'
+                    ))
             if (
                 instance.settlement_journal_id
                 and instance.settlement_journal_id.company_id != instance.company_id

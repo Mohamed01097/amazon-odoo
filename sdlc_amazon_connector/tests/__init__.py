@@ -36,3 +36,4 @@ from . import test_patch_classification_fees_reserved
 from . import test_manual_settlement_upload_wizard
 from . import test_opening_balance
 from . import test_v6_patch_integration
+from . import test_transaction_date

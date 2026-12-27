@@ -38,6 +38,7 @@
                     <button name="action_export_stock" type="object" string="Export Stock" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_stock" type="object" string="Reconcile FBA Inventory" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_open_opening_balance_wizard" type="object" string="FBA Opening Balance" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_open_date_range_upload_wizard" type="object" string="Upload Date Range Report" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_update_prices" type="object" string="Push Prices" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_prices" type="object" string="Pull Prices (Amazon→Odoo)" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_export_all_products" type="object" string="Export Products" groups="sdlc_amazon_connector.group_amazon_manager"/>
@@ -147,7 +148,10 @@
                         </group>
                         <group string="Monthly Entry Split">
                             <field name="settlement_split_by_month"/>
-                            <field name="amazon_month_carry_account_id" invisible="not settlement_split_by_month"/>
+                            <field name="amazon_month_carry_account_id" invisible="not settlement_split_by_month and not settlement_use_transaction_date"/>
+                        </group>
+                        <group string="Transaction-Date Accounting (requires accountant confirmation before enabling)">
+                            <field name="settlement_use_transaction_date"/>
                         </group>
                     </group>
                     <separator string="FBA Stock Structure"
