@@ -114,7 +114,7 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
                 continue
             yield dict(zip(header, (cell.strip() for cell in row)))
 
-    def _check_access(self):
+    def _check_manager_access(self):
         if not self.env.user.has_group('sdlc_amazon_connector.group_amazon_manager'):
             raise UserError(_('Only Amazon managers can upload Date Range reports.'))
 
@@ -171,7 +171,7 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
 
     def action_import(self):
         self.ensure_one()
-        self._check_access()
+        self._check_manager_access()
         raw = self._decode_file()
         instance = self.instance_id
         dates = defaultdict(list)
