@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_amazon_advertising_reconcile_wizard_form" model="ir.ui.view">
+        <field name="name">amazon.advertising.reconcile.wizard.form</field>
+        <field name="model">amazon.advertising.reconcile.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Reconcile Amazon Advertising">
+                <div class="alert alert-info" role="status">
+                    Choose the settlement advertising deductions and the vendor
+                    bills or credit notes that pay for them. Nothing is matched
+                    automatically on amount alone: two advertising charges of the
+                    same size in one month are ordinary, and pairing the wrong
+                    two would leave the real pair open.
+                </div>
+                <group>
+                    <group>
+                        <field name="instance_id" readonly="1"/>
+                        <field name="partner_id"/>
+                        <field name="company_id" invisible="1"/>
+                        <field name="currency_id" invisible="1"/>
+                        <field name="available_settlement_line_ids" invisible="1"/>
+                        <field name="available_bill_line_ids" invisible="1"/>
+                    </group>
+                    <group>
+                        <field name="settlement_total"/>
+                        <field name="bill_total"/>
+                        <field name="difference"/>
+                    </group>
+                </group>
+                <notebook>
+                    <page string="Settlement Advertising Items">
+                        <field name="settlement_line_ids" widget="many2many">
+                            <list>
+                                <field name="date"/>
+                                <field name="move_id"/>
+                                <field name="name"/>
+                                <field name="amount_residual"/>
+                            </list>
+                        </field>
+                    </page>
+                    <page string="Vendor Bills and Credit Notes">
+                        <field name="bill_line_ids" widget="many2many">
+                            <list>
+                                <field name="date"/>
+                                <field name="move_id"/>
+                                <field name="name"/>
+                                <field name="amount_residual"/>
+                            </list>
+                        </field>
+                    </page>
+                </notebook>
+                <footer>
+                    <button name="action_reconcile" type="object"
+                            string="Reconcile" class="btn-primary"/>
+                    <button string="Cancel" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+</odoo>

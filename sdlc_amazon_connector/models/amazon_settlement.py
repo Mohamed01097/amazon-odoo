@@ -455,6 +455,158 @@ class AmazonSettlementReport(models.Model):
             return stamp.replace(tzinfo=timezone.utc).astimezone(tz).date() < cutoff
         return self.line_ids.filtered('active').filtered(is_before)
 
+    def _reset_blocking_reasons(self):
+        """Every reason this settlement's accounting entries may not be deleted.
+
+        Collected as a list rather than raised one at a time so the whole
+        picture is reported at once -- a reset that fails four times in a row,
+        each on a different objection, teaches nobody anything.
+        """
+        self.ensure_one()
+        reasons = []
+        moves = self._all_moves()
+        if not moves:
+            reasons.append(_('This settlement has no accounting entry to reset.'))
+            return reasons
+
+        posted = moves.filtered(lambda move: move.state != 'draft')
+        if posted:
+            # Deliberately rejects the WHOLE operation rather than resetting
+            # the draft months and leaving the posted ones: a settlement
+            # half-reset is neither its old entry nor a regenerable one, and
+            # its Clearing would no longer equal its payout.
+            reasons.append(_(
+                'Entries %(names)s are not draft (%(states)s). A posted entry is '
+                'reversed through accounting, never deleted, so the whole reset '
+                'is refused rather than leaving this settlement half-reset.',
+                names=', '.join(posted.mapped(lambda m: m.name or _('(unnamed)'))),
+                states=', '.join(sorted(set(posted.mapped('state')))),
+            ))
+
+        foreign = moves.filtered(
+            lambda move: move.amazon_settlement_id and move.amazon_settlement_id != self
+        )
+        if foreign:
+            reasons.append(_(
+                'Entry %(name)s belongs to another settlement and will not be touched.',
+                name=foreign[:1].name or _('(unnamed)'),
+            ))
+        wrong_company = moves.filtered(lambda move: move.company_id != self.company_id)
+        if wrong_company:
+            reasons.append(_(
+                'Entry %(name)s belongs to another company.',
+                name=wrong_company[:1].name or _('(unnamed)'),
+            ))
+
+        allocations = self.payout_allocation_ids.filtered(lambda a: a.exists())
+        if allocations:
+            reasons.append(_(
+                'This settlement is allocated to payout(s) %(payouts)s. Remove the '
+                'payout allocation first -- deleting the entry underneath a payout '
+                'would leave the payout reconciled against nothing.',
+                payouts=', '.join(sorted(set(
+                    allocations.mapped(lambda a: a.payout_id.display_name or '?')
+                ))),
+            ))
+
+        reconciled = moves.line_ids.filtered(lambda line: line.reconciled)
+        if reconciled:
+            reasons.append(_(
+                '%(count)s journal item(s) are already reconciled. Undo the '
+                'reconciliation before resetting.', count=len(reconciled),
+            ))
+        partials = moves.line_ids.filtered(
+            lambda line: line.matched_debit_ids or line.matched_credit_ids
+        )
+        if partials:
+            reasons.append(_(
+                '%(count)s journal item(s) carry partial reconciliations.',
+                count=len(partials),
+            ))
+        return reasons
+
+    def action_reset_accounting_entry(self):
+        """Delete this settlement's own DRAFT accounting entries so they can be
+        regenerated from corrected source data.
+
+        AMAZON-V9 §3. Needed because a transaction-date or classification
+        correction only reaches the books by rebuilding the entry, and the
+        entry could not be deleted at all: the settlement's own
+        ``clearing_move_line_id`` and ``account_move_id`` both reference it
+        with ondelete='restrict', so Odoo refused.
+
+        Scope is every entry the settlement owns -- a legacy single move, a
+        V8 month-split set, and the pre-Cut-Off opening-closing move -- and
+        nothing else. What it deliberately does NOT touch: the settlement's
+        own lines, their transaction dates, their classifications, or any
+        imported evidence. Only the generated accounting is removed, so a
+        regenerated entry is built from exactly the same source as before
+        plus whatever was corrected.
+        """
+        self.ensure_one()
+        # Two authorizations, both server-side so neither can be bypassed by
+        # calling the method directly: Amazon manager, because this is an
+        # Amazon operation, AND accounting rights, because the thing being
+        # deleted is a journal entry. Checking only the first would let an
+        # Amazon manager delete accounting records they may not even read.
+        self.instance_id._check_amazon_manager_access()
+        if not (
+            self.env.su
+            or self.env.user.has_group('account.group_account_user')
+            or self.env.user.has_group('account.group_account_manager')
+        ):
+            raise AccessError(_(
+                'Deleting an accounting entry also requires accounting rights.'
+            ))
+        # Lock this settlement row for the transaction so a concurrent reset
+        # or journal generation cannot interleave with this one. A lock, not
+        # a mutation -- the deletion itself goes through the ORM below.
+        self.env.cr.execute(
+            'SELECT id FROM amazon_settlement_report WHERE id = %s FOR UPDATE NOWAIT',
+            (self.id,),
+        )
+        self.invalidate_recordset()
+
+        reasons = self.sudo()._reset_blocking_reasons()
+        if reasons:
+            raise UserError(
+                _('This accounting entry cannot be reset:\n\n- %s') % '\n- '.join(reasons)
+            )
+
+        moves = self.sudo()._all_moves()
+        # Verified settlement-owned and draft by _reset_blocking_reasons above;
+        # recorded before deletion so the audit note can name them afterwards.
+        names = ', '.join(moves.mapped(lambda move: move.name or _('(unnamed)')))
+        count = len(moves)
+
+        # Clear the references that restrict the delete, through the ORM.
+        # clearing_move_line_id also feeds allocation.settlement_clearing_move_line_id
+        # as a stored related field, so clearing it here keeps that in step too.
+        self.sudo().write({'clearing_move_line_id': False, 'account_move_id': False})
+        self.env.flush_all()
+        moves.sudo().unlink()
+        self.invalidate_recordset()
+
+        body = _(
+            'Accounting reset by %(user)s: %(count)s draft entry/entries deleted '
+            '(%(names)s). Settlement lines, transaction dates and classifications '
+            'were left unchanged, so the entry can be regenerated.',
+            user=self.env.user.display_name, count=count, names=names,
+        )
+        if hasattr(self, 'message_post'):
+            self.sudo().message_post(body=body)
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _('Accounting Entry Reset'),
+                'message': _('%(count)s draft entry/entries deleted. The settlement '
+                             'can be regenerated.', count=count),
+                'type': 'success',
+                'next': {'type': 'ir.actions.act_window_close'},
+            },
+        }
+
     def action_view_accounting_entry(self):
         self.ensure_one()
         if not self.account_move_id:
@@ -714,6 +866,20 @@ class AmazonSettlementReport(models.Model):
                     partner=instance.amazon_advertising_partner_id.display_name,
                 ))
 
+        pending_reviews = self.env['amazon.transaction.date.review'].sudo().search_count([
+            ('settlement_id', '=', self.id), ('state', '=', 'pending'),
+        ])
+        if pending_reviews:
+            # AMAZON-V9 Sec 1. An event whose transaction date could not be
+            # established is exactly an amount whose accounting month is
+            # unknown. Generating the entry anyway would silently commit
+            # whichever month the unresolved line happens to carry.
+            errors.append(_(
+                '%(count)s Amazon event(s) still have an unresolved transaction '
+                'date. Resolve them under Transaction Date Review before creating '
+                'the accounting entry.', count=pending_reviews,
+            ))
+
         pre_lines = self._pre_cutoff_lines()
         if (instance.settlement_split_by_month or pre_lines) and (self.deposit_date or self.settlement_end_date):
             default_day = (self.deposit_date or self.settlement_end_date).date()
@@ -862,6 +1028,38 @@ class AmazonSettlementReport(models.Model):
             })
         return values
 
+    def _optional_vat_applies(self, line):
+        """Whether an optional, instance-configured VAT policy covers `line`.
+
+        AMAZON-V9 Sec 8. Two amounts are tax-free under the approved temporary
+        policy and may each be switched to VAT-inclusive independently:
+
+        * Customer-collected COD -- what the customer handed the courier.
+          Kept strictly apart from the merchant CODFee Amazon charges, which
+          is a different amount with its own already-approved treatment and
+          its own fee_category; nothing here can reach it.
+        * Seller Rewards -- recognised from the Amazon transaction type
+          rather than the coarse 'other_credit' category, so enabling the
+          policy cannot sweep in unrelated other-credit amounts.
+
+        Both default off, so an instance that has not opted in posts exactly
+        as it does today.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        if instance.settlement_tax_rate <= 0.0:
+            return False
+        if (
+            instance.settlement_cod_collected_vat
+            and line.normalized_category == 'cod_refund'
+        ):
+            return True
+        if instance.settlement_seller_rewards_vat and 'seller reward' in (
+            line.amazon_transaction_type_raw or line.transaction_type or ''
+        ).strip().lower():
+            return True
+        return False
+
     def _tax_inclusive_applies(self, line):
         """Whether `line` should be split into net revenue + VAT.
 
@@ -887,12 +1085,16 @@ class AmazonSettlementReport(models.Model):
         """
         self.ensure_one()
         instance = self.instance_id
-        if not (
+        covered = (
             instance.settlement_prices_include_tax
             and instance.settlement_tax_rate > 0.0
             and instance.settlement_accounting_strategy == 'settlement_based'
             and line.normalized_category in TAX_INCLUSIVE_CATEGORIES
-        ):
+        ) or (
+            instance.settlement_accounting_strategy == 'settlement_based'
+            and self._optional_vat_applies(line)
+        )
+        if not covered:
             return False, False
         order_key = line.amazon_order_id or line.order_id_ref
         if order_key:
@@ -1024,16 +1226,23 @@ class AmazonSettlementReport(models.Model):
                 instance.settlement_accounting_strategy == 'invoice_aware'
                 and line.normalized_category in INVOICE_FINANCIAL_CATEGORIES
             )
+            analytic = self._analytic_distribution_for(
+                self.env['account.account'].browse(values['account_id']))
+            # Analytic distribution joins the compatibility key: merging two
+            # amounts that belong to different analytic accounts would destroy
+            # exactly the split the distribution exists to record.
             key = (
                 values['account_id'], values.get('partner_id') or False,
                 values.get('currency_id') or False, treatment, tax_account.id,
                 line.id if per_invoice else False,
+                repr(analytic) if analytic else False,
             )
             if key not in buckets:
                 buckets[key] = {
                     'balance': 0.0, 'amount_currency': 0.0, 'count': 0,
                     'categories': set(), 'tax_account': tax_account,
                     'treatment': treatment, 'values': values,
+                    'analytic': analytic,
                 }
                 order.append(key)
             bucket = buckets[key]
@@ -1080,6 +1289,8 @@ class AmazonSettlementReport(models.Model):
                 name=self._aggregated_line_name(bucket),
                 debit=max(net, 0.0), credit=max(-net, 0.0),
             )
+            if bucket['analytic']:
+                item['analytic_distribution'] = bucket['analytic']
             if foreign:
                 item['amount_currency'] = net_currency
             if company_currency.is_zero(net) and (not foreign or self.currency_id.is_zero(net_currency)):
@@ -1189,6 +1400,48 @@ class AmazonSettlementReport(models.Model):
         if not partner:
             return self.env['account.account']
         return partner.with_company(self.company_id).property_account_payable_id
+
+    def _analytic_distribution_for(self, account):
+        """Analytic distribution for one aggregated journal item, or False.
+
+        AMAZON-V9 Sec 6. Applied only to amounts that describe how the channel
+        performed -- its revenue and its costs. Deliberately NOT applied to:
+
+        * Amazon Clearing, the advertising supplier payable, and any
+          receivable or bank position: these are balance-sheet positions and
+          how the money moves, not what it cost to earn.
+        * Tax-only items: VAT is a liability to the authority, and carrying
+          analytic distribution on it would double-count economics the net
+          line already records.
+        * Opening-balance and opening-closing amounts, whose periods predate
+          this channel's analytic history (their accounts are excluded here,
+          and those entries carry no revenue/expense item of their own).
+
+        Returns False when the instance has no distribution configured, which
+        is every existing instance -- so posting is unchanged until somebody
+        deliberately sets one.
+        """
+        self.ensure_one()
+        distribution = self.instance_id.amazon_analytic_distribution
+        if not distribution or not account:
+            return False
+        instance = self.instance_id
+        excluded = {
+            instance.amazon_clearing_account_id.id,
+            instance.amazon_tax_account_id.id,
+            instance.amazon_pending_input_tax_account_id.id,
+            instance.amazon_month_carry_account_id.id,
+            self._advertising_payable_account().id,
+        }
+        excluded.discard(False)
+        if account.id in excluded:
+            return False
+        if account.account_type in (
+            'asset_receivable', 'liability_payable', 'asset_cash',
+            'liability_credit_card', 'equity', 'equity_unaffected',
+        ):
+            return False
+        return distribution
 
     def _clearing_line_values(self, balance, amount_currency, group_date=False):
         """One Amazon Clearing journal item for `balance`.
@@ -1914,6 +2167,10 @@ class AmazonSettlementReport(models.Model):
                 'control_row_count': control_row_count,
             })
             settlement._recompute_reconciliation()
+            # AMAZON-V9 Sec 7: record reimbursement events as they arrive.
+            # Idempotent, and financial-only -- it never moves stock.
+            self.env['amazon.inventory.reimbursement']._record_for_settlement(
+                settlement)
             imported |= settlement
             total_issue_count += len(errors)
 

@@ -411,6 +411,44 @@ class AmazonInstanceOpeningBalance(models.Model):
     # Apply
     # ------------------------------------------------------------------
 
+    def _opening_balance_quantities_only_blockers(self, products):
+        """Why a quantities-only opening balance is not safe here, if it isn't.
+
+        AMAZON-V9 Sec 9. "Quantities only" is not a suppression switch and
+        there is no safe way to build one: under perpetual (real-time)
+        valuation Odoo values an inventory adjustment by design, and the only
+        ways to stop it -- changing the valuation method, the costing method,
+        or the product cost for the duration -- all corrupt the valuation of
+        every other movement of that product.
+
+        So this mode does not suppress anything. It verifies that the
+        products are already under periodic valuation, where Odoo creates no
+        automatic valuation entry in the first place and inventory value is
+        recognised deliberately at closing. Where that holds, quantities-only
+        is simply what Odoo already does, and no duplicate value can arise.
+        Where it does not, this returns the reasons and the caller refuses.
+        """
+        self.ensure_one()
+        blockers = []
+        perpetual = products.filtered(
+            lambda product: product.with_company(
+                self.company_id).valuation == 'real_time')
+        if perpetual:
+            blockers.append(_(
+                '%(count)s product(s) are under Perpetual (at invoicing) '
+                'valuation for %(company)s, where Odoo values an inventory '
+                'adjustment by design: %(names)s. Quantities-only is refused '
+                'rather than suppressing that valuation, which would make '
+                'inventory quantity and inventory value disagree. Either '
+                'apply the opening balance normally and accept the valuation '
+                'entry, or have the accountant move these products to '
+                'Periodic valuation as a deliberate, permanent decision '
+                'before applying it.',
+                count=len(perpetual), company=self.company_id.display_name,
+                names=', '.join(perpetual[:5].mapped('display_name')),
+            ))
+        return blockers
+
     def _opening_balance_precheck(self, run, force, reason):
         self.ensure_one()
         if run.state != 'completed' or not run.snapshot_complete:
@@ -485,6 +523,7 @@ class AmazonInstanceOpeningBalance(models.Model):
 
     def action_apply_opening_balance(
         self, run, include_customer_orders=False, force=False, reason=None,
+        quantities_only=False,
     ):
         """Set FBA locations to the Amazon snapshot and align the cutover.
 
@@ -509,6 +548,21 @@ class AmazonInstanceOpeningBalance(models.Model):
         self.invalidate_recordset(['opening_balance_applied_at', 'opening_balance_run_id'])
 
         snapshot_at = self._opening_balance_precheck(run, force, reason)
+        if quantities_only:
+            # AMAZON-V9 Sec 9: explicit, opt-in, and refused rather than
+            # forced where the valuation configuration does not support it.
+            rows = self._opening_balance_plan(
+                run, include_customer_orders=include_customer_orders)[0]
+            products = self.env['product.product'].browse(sorted({
+                row['product'].id for row in rows
+                if row.get('product') and row.get('needs_change')
+            }))
+            blockers = self._opening_balance_quantities_only_blockers(products)
+            if blockers:
+                raise UserError(_(
+                    'A quantities-only opening balance is not safe here:\n\n%s',
+                    '\n\n'.join(blockers),
+                ))
         rows, unmapped, issues = self._opening_balance_plan(run, include_customer_orders)
         if unmapped:
             raise UserError(_(

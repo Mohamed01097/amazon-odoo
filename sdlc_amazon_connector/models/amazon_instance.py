@@ -518,6 +518,43 @@ class AmazonInstance(models.Model):
              'journal line partner, e.g. when advertising spend is tracked against '
              'a payable for this vendor.',
     )
+    settlement_cod_collected_vat = fields.Boolean(
+        string='Customer COD Includes VAT', default=False,
+        help='Off by default, matching the approved temporary policy that '
+             'customer-collected cash on delivery is recorded tax-free.\n\n'
+             'When enabled, newly generated entries treat the customer-collected '
+             'COD amount as VAT-inclusive at the configured rate. This is the '
+             'amount the customer paid the courier -- it is NOT the merchant '
+             'CODFee Amazon charges, whose VAT treatment is already approved '
+             'and is not affected by this setting.\n\n'
+             'Existing journal entries are never changed.',
+    )
+    settlement_seller_rewards_vat = fields.Boolean(
+        string='Seller Rewards Include VAT', default=False,
+        help='Off by default, matching the approved temporary policy that '
+             'seller rewards are recorded tax-free. When enabled, newly '
+             'generated entries treat a Seller Rewards amount as VAT-inclusive '
+             'at the configured rate. Existing entries are never changed.',
+    )
+
+    amazon_analytic_distribution = fields.Json(
+        string='Amazon Analytic Distribution',
+        help='Optional. Analytic distribution applied automatically to the '
+             'revenue and expense journal items of this instance\'s settlement '
+             'entries -- for example 100%% to an "Amazon Seller" analytic '
+             'account on the Channel plan.\n\n'
+             'It is never applied to Clearing, supplier payable, receivable, '
+             'tax-only, opening-balance or payout lines: those are balance-sheet '
+             'or settlement-mechanics items, not channel performance.\n\n'
+             'Empty by default, so existing instances keep posting exactly as '
+             'they do today.',
+    )
+    amazon_analytic_precision = fields.Integer(
+        string='Analytic Precision',
+        default=lambda self: self.env['decimal.precision'].precision_get(
+            'Percentage Analytic'),
+    )
+
     amazon_advertising_policy = fields.Selection(
         [
             ('direct_expense', 'Direct Expense'),

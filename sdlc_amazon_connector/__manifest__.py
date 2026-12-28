@@ -1,6 +1,6 @@
 {
     'name': 'Odoo Amazon Connector',
-    'version': '19.0.11.13.0',
+    'version': '19.0.11.14.0',
     'summary': 'Amazon SP-API Connector for Odoo with Orders, Products, FBA, Settlements, Inventory, Pricing, Returns, and AI Automation',
     'description': """
         Complete Amazon-Odoo connector with Amazon SP-API integration,
@@ -81,6 +81,9 @@
         'views/order_status_sync_job_view.xml',
         'views/fba_sale_stock_event_view.xml',
         'views/settlement_view.xml',
+        'views/transaction_date_review_view.xml',
+        'views/advertising_reconcile_view.xml',
+        'views/inventory_reimbursement_view.xml',
         'views/payout_view.xml',
         'views/return_view.xml',
         'views/removal_order_view.xml',

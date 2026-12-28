@@ -459,6 +459,20 @@
         <field name="domain_force">[('company_id', 'in', company_ids)]</field>
         <field name="groups" eval="[Command.clear()]"/>
     </record>
+    <record id="rule_amazon_transaction_date_review_company" model="ir.rule">
+        <field name="name">Amazon transaction date reviews by company</field>
+        <field name="model_id" ref="model_amazon_transaction_date_review"/>
+        <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+        <field name="groups" eval="[Command.clear()]"/>
+    </record>
+
+    <record id="rule_amazon_inventory_reimbursement_company" model="ir.rule">
+        <field name="name">Amazon Reimbursement: company isolation</field>
+        <field name="model_id" ref="model_amazon_inventory_reimbursement"/>
+        <field name="domain_force">[('company_id','in',company_ids)]</field>
+        <field name="groups" eval="[(5,0,0)]"/>
+    </record>
+
     <record id="rule_amazon_payout_company" model="ir.rule">
         <field name="name">Amazon payouts by company</field>
         <field name="model_id" ref="model_amazon_payout"/>

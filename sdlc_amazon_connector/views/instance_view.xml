@@ -131,6 +131,24 @@
                             <field name="amazon_advertising_account_id"/>
                             <field name="amazon_advertising_partner_id"/>
                             <field name="amazon_advertising_policy"/>
+                            <field name="amazon_advertising_overdue_days"
+                                   invisible="amazon_advertising_policy != 'vendor_bill_clearing'"/>
+                            <button name="action_open_advertising_reconcile" type="object"
+                                    string="Reconcile Advertising" class="btn-link"
+                                    icon="fa-exchange" colspan="2"
+                                    invisible="amazon_advertising_policy != 'vendor_bill_clearing'"
+                                    groups="sdlc_amazon_connector.group_amazon_manager"/>
+                            <button name="action_view_unreconciled_advertising" type="object"
+                                    string="Unreconciled Advertising" class="btn-link"
+                                    icon="fa-list" colspan="2"
+                                    invisible="amazon_advertising_policy != 'vendor_bill_clearing'"
+                                    groups="sdlc_amazon_connector.group_amazon_manager"/>
+                            <field name="settlement_cod_collected_vat"/>
+                            <field name="settlement_seller_rewards_vat"/>
+                            <field name="amazon_analytic_precision" invisible="1"/>
+                            <field name="amazon_analytic_distribution"
+                                   widget="analytic_distribution"
+                                   options="{'product_field': False, 'business_domain': 'general', 'account_field': False}"/>
                             <field name="amazon_refund_fee_account_id"/>
                             <field name="amazon_shipping_service_fee_account_id"/>
                             <field name="amazon_reimbursement_account_id"/>

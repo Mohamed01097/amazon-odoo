@@ -73,6 +73,11 @@
                             string="Create Accounting Entry" class="btn-primary"
                             invisible="account_move_id or accounting_state != 'ready'"
                             groups="account.group_account_user,account.group_account_manager"/>
+                    <button name="action_reset_accounting_entry" type="object"
+                            string="Reset Accounting Entry"
+                            confirm="This deletes this settlement's draft accounting entries so they can be regenerated. Settlement lines, transaction dates and classifications are kept. Continue?"
+                            invisible="not account_move_id or accounting_state == 'posted'"
+                            groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_register_payout" type="object"
                             string="Register Payout" class="btn-primary"
                             invisible="accounting_state != 'posted' or payout_remaining_amount &lt;= 0"
@@ -251,6 +256,9 @@
                 <field name="amount" sum="Net"/>
                 <field name="currency_code"/>
                 <field name="normalized_category" widget="badge"/>
+                <field name="adjustment_id" optional="show"/>
+                <field name="shipment_id" optional="show"/>
+                <field name="transaction_date" optional="hide"/>
                 <field name="fee_category" optional="hide"/>
                 <field name="is_fee_tax" optional="hide"/>
                 <field name="reimbursement_id" optional="hide"/>

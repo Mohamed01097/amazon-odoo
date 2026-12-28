@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_amazon_inventory_reimbursement_list" model="ir.ui.view">
+        <field name="name">amazon.inventory.reimbursement.list</field>
+        <field name="model">amazon.inventory.reimbursement</field>
+        <field name="arch" type="xml">
+            <list string="Amazon Reimbursements"
+                  decoration-warning="stock_implication == 'possible'"
+                  decoration-muted="state == 'not_applicable'">
+                <field name="posted_date"/>
+                <field name="settlement_id"/>
+                <field name="amazon_order_id"/>
+                <field name="sku"/>
+                <field name="reason_code"/>
+                <field name="amount" sum="Total"/>
+                <field name="quantity" optional="hide"/>
+                <field name="stock_implication"/>
+                <field name="interpretation_confidence" optional="show"/>
+                <field name="pre_cutoff" optional="hide"/>
+                <field name="state"/>
+                <field name="company_id" column_invisible="1"/>
+                <field name="currency_id" column_invisible="1"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_amazon_inventory_reimbursement_form" model="ir.ui.view">
+        <field name="name">amazon.inventory.reimbursement.form</field>
+        <field name="model">amazon.inventory.reimbursement</field>
+        <field name="arch" type="xml">
+            <form string="Amazon Reimbursement">
+                <header>
+                    <button name="action_mark_reviewed" type="object"
+                            string="Mark Reviewed" class="btn-primary"
+                            invisible="state != 'recorded'"
+                            groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_mark_not_applicable" type="object"
+                            string="No Action Needed"
+                            invisible="state != 'recorded'"
+                            groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <field name="state" widget="statusbar"/>
+                </header>
+                <sheet>
+                    <div class="alert alert-warning" role="status"
+                         invisible="stock_implication != 'possible'">
+                        Amazon paid for this unit. That is not the same as
+                        knowing what happened to it: Amazon also reinstates
+                        inventory it previously declared lost. Confirm the
+                        physical position before adjusting any stock, and make
+                        any adjustment through the normal inventory process.
+                    </div>
+                    <group>
+                        <group>
+                            <field name="settlement_id" readonly="1"/>
+                            <field name="line_id" readonly="1"/>
+                            <field name="instance_id" readonly="1"/>
+                            <field name="company_id" readonly="1"/>
+                            <field name="currency_id" invisible="1"/>
+                        </group>
+                        <group>
+                            <field name="amazon_order_id" readonly="1"/>
+                            <field name="sku" readonly="1"/>
+                            <field name="posted_date" readonly="1"/>
+                            <field name="amount" readonly="1"/>
+                            <field name="quantity" readonly="1"/>
+                            <field name="pre_cutoff" readonly="1"/>
+                        </group>
+                    </group>
+                    <group string="What Amazon said">
+                        <field name="reason_code" readonly="1"/>
+                        <field name="stock_implication" readonly="1"/>
+                        <field name="interpretation_confidence" readonly="1"/>
+                        <field name="reason_note" readonly="1"/>
+                    </group>
+                    <group string="Review">
+                        <field name="review_note"
+                               placeholder="What was checked, and what the physical position actually is."/>
+                        <field name="reviewed_by_id" readonly="1"/>
+                        <field name="reviewed_on" readonly="1"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_amazon_inventory_reimbursement_search" model="ir.ui.view">
+        <field name="name">amazon.inventory.reimbursement.search</field>
+        <field name="model">amazon.inventory.reimbursement</field>
+        <field name="arch" type="xml">
+            <search string="Amazon Reimbursements">
+                <field name="amazon_order_id"/>
+                <field name="sku"/>
+                <field name="reason_code"/>
+                <field name="settlement_id"/>
+                <filter name="recorded" string="Not Reviewed"
+                        domain="[('state', '=', 'recorded')]"/>
+                <filter name="possible" string="Inventory Movement Possible"
+                        domain="[('stock_implication', '=', 'possible')]"/>
+                <filter name="unverified" string="Unverified Reason Code"
+                        domain="[('interpretation_confidence', '=', 'unverified')]"/>
+                <separator/>
+                <filter name="pre_cutoff" string="Before Cut-Off"
+                        domain="[('pre_cutoff', '=', True)]"/>
+                <group>
+                    <filter name="group_reason" string="Reason Code"
+                            context="{'group_by': 'reason_code'}"/>
+                    <filter name="group_state" string="Status"
+                            context="{'group_by': 'state'}"/>
+                    <filter name="group_settlement" string="Settlement"
+                            context="{'group_by': 'settlement_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_amazon_inventory_reimbursement" model="ir.actions.act_window">
+        <field name="name">Reimbursements</field>
+        <field name="res_model">amazon.inventory.reimbursement</field>
+        <field name="view_mode">list,form</field>
+        <field name="context">{'search_default_recorded': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">No reimbursements recorded yet</p>
+            <p>
+                Amazon reimbursements appear here as settlements are imported.
+                They record the compensation Amazon paid and the reason it
+                gave, without changing stock: a payment is not proof of what
+                happened to the unit.
+            </p>
+        </field>
+    </record>
+
+</odoo>
