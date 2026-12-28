@@ -78,24 +78,37 @@ class TestFeeVatSplit(TestShippingAndFeeAccounts):
         ]
 
     def test_01_commission_fee_is_split_net_and_vat(self):
+        """Pending VAT now holds the commission's own split (2.80) plus the
+        storage row's explicit "Tax on fee" amount (1.40). AMAZON-V6 kept the
+        latter on the fee account; AMAZON-V8 §3 routes an explicit tax figure
+        to the input-VAT account instead, since it IS input VAT. The split
+        arithmetic this test exists to check is unchanged -- the commission
+        still nets to 20.00 with 2.80 of VAT extracted."""
         _settlement, move = self._import_and_book('V6-FEEVAT-1')
         totals = self._amount_by_account(move)
         self.assertAlmostEqual(totals['720004'], -20.00)     # commission net of VAT
-        self.assertAlmostEqual(totals['720040'], -2.80)      # pending VAT: commission's own split only
+        self.assertAlmostEqual(totals['720040'], -(2.80 + 1.40))
 
     def test_02_explicit_tax_on_fee_row_is_never_split_again(self):
         """The storage base fee (fee_category='storage') is excluded from
         FEE_VAT_INCLUSIVE_CATEGORIES entirely, and the storage row's own
         explicit "Tax on fee" line (is_fee_tax=True) is an additional,
-        independent exclusion -- both land exactly where they always did
-        (the FBA fee account, same as the base fee, via the unmapped-
-        storage-account fallback), never split into pending input VAT."""
+        independent exclusion -- neither is ever SPLIT into net + VAT.
+
+        That no-double-extraction guarantee, which is what this test is for,
+        is unchanged. What changed is only where the explicit tax amount
+        comes to rest: AMAZON-V6 left it on the fee account beside its base
+        fee, and AMAZON-V8 §3 sends it to the input-VAT account, because an
+        explicit tax figure is input VAT rather than more fee expense. The
+        full 1.40 still moves as one amount -- it is routed, never split."""
         _settlement, move = self._import_and_book('V6-FEEVAT-2')
         totals = self._amount_by_account(move)
-        self.assertAlmostEqual(totals['720005'], -(10.00 + 1.40))  # storage base + its own tax-on-fee row
-        # Pending VAT holds ONLY commission's split -- the storage Tax-on-fee
-        # amount (-1.40) never reaches it, proving no double extraction.
-        self.assertAlmostEqual(totals['720040'], -2.80)
+        self.assertAlmostEqual(totals['720005'], -10.00)   # storage base fee, unsplit
+        # Pending VAT holds commission's split (2.80) plus the storage
+        # Tax-on-fee amount in full (1.40) -- 1.40 arriving whole is the
+        # proof it was never split; a double extraction would show 1.40
+        # PLUS a further ~0.17 taken out of it.
+        self.assertAlmostEqual(totals['720040'], -(2.80 + 1.40))
 
     def test_03_flag_off_keeps_fees_gross(self):
         self.instance.settlement_fees_include_tax = False
@@ -116,21 +129,27 @@ class TestFeeVatSplit(TestShippingAndFeeAccounts):
         with self.assertRaises(ValidationError):
             self.instance.amazon_pending_input_tax_account_id = False
 
-    def test_05_cod_fee_category_is_not_split(self):
-        """CODFee classifies as ('amazon_fee', 'cod_fee') (AMAZON-DEV-001,
-        preserved from 19.0.11.10.0) -- 'cod_fee' has no specific account
-        mapping, so it falls back to the generic Amazon Fee account, and is
-        deliberately absent from FEE_VAT_INCLUSIVE_CATEGORIES -- it must
-        stay gross even with the flag on, since no accountant confirmation
-        exists for its VAT treatment specifically."""
+    def test_05_cod_fee_is_vat_inclusive_and_on_the_fba_fee_account(self):
+        """CODFee still classifies as ('amazon_fee', 'cod_fee') (AMAZON-DEV-001,
+        preserved from 19.0.11.10.0), but both things AMAZON-V6 deliberately
+        left alone about it have since been decided and are now superseded.
+
+        V6 kept it gross and on the generic fee account for one stated
+        reason: "no accountant confirmation exists for its VAT treatment
+        specifically". AMAZON-V8 §2 supplies exactly that confirmation --
+        the merchant-billed COD fee is a VAT-inclusive fulfillment charge --
+        so it is now split like any other inclusive fee and routed to the
+        FBA fee account. This test is kept, with its assertions corrected,
+        as the record of what V6 itself did and did not settle."""
         self.rows = [
             ('Order', 'ItemPrice', 'Principal', 114.00),
             ('Order', 'ItemFees', 'CODFee', -5.70),
         ]
         _settlement, move = self._import_and_book('V6-FEEVAT-5')
         totals = self._amount_by_account(move)
-        self.assertAlmostEqual(totals['720004'], -5.70)  # unsplit, full gross amount
-        self.assertNotIn('720040', totals)
+        self.assertAlmostEqual(totals['720005'], -5.00)  # FBA fee account, net of VAT
+        self.assertAlmostEqual(totals['720040'], -0.70)  # 5.70 x 14/114
+        self.assertNotIn('720004', totals)               # generic fee account unused
 
 
 @tagged('post_install', '-at_install', 'amazon_v6_reclassify')

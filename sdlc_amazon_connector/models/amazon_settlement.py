@@ -60,6 +60,17 @@ FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY = {
     'advertising': 'amazon_advertising_account_id',
     'refund_administration': 'amazon_refund_fee_account_id',
     'shipping_service': 'amazon_shipping_service_fee_account_id',
+    # AMAZON-V8 §2: the COD collection fee and the shipping chargeback are
+    # both fulfillment charges Amazon bills the merchant, so the accountant
+    # approved routing them to the FBA fee account rather than the generic
+    # Amazon fee account. Mapped through the configured field, never a
+    # hardcoded account code, so each company keeps its own destination.
+    'cod_fee': 'amazon_fba_fee_account_id',
+    'shipping_chargeback': 'amazon_fba_fee_account_id',
+    # AMAZON-V8 §3: a removal fee is the same kind of inventory-handling
+    # charge as storage and shares its account, but keeps its own
+    # fee_category so removal stays separable from storage in reporting.
+    'removal': 'amazon_storage_fee_account_id',
 }
 INVOICE_FINANCIAL_CATEGORIES = {'sale', 'refund', 'promotion', 'tax', 'shipping'}
 # Categories whose amounts already contain VAT when the instance is flagged
@@ -76,6 +87,14 @@ TAX_INCLUSIVE_CATEGORIES = {'sale', 'refund', 'promotion', 'shipping'}
 # fee_category, as an additional per-line guard against double extraction.
 FEE_VAT_INCLUSIVE_CATEGORIES = {
     'referral_commission', 'fba_fulfillment', 'refund_administration', 'shipping_service',
+    # AMAZON-V8 §2: approved inclusive VAT treatment for both merchant-billed
+    # fulfillment charges. 'shipping_chargeback' was previously classified as
+    # 'shipping_service' and so was already split; listing it here keeps that
+    # treatment unchanged now that it has its own fee_category.
+    'cod_fee', 'shipping_chargeback',
+    # 'removal' is deliberately absent, for the same reason 'storage' is:
+    # Amazon sends a separate explicit "Tax on fee" row for these, so
+    # splitting the principal again would count that VAT twice.
 }
 # Amazon Egypt's V2 flat file reports dates as DD.MM.YYYY (optionally with a
 # time part), never ISO. dateutil.parse with no hint reads that as MM.DD and
@@ -512,6 +531,28 @@ class AmazonSettlementReport(models.Model):
         """Return the account for a settlement line (fee_category aware)."""
         self.ensure_one()
         instance = self.instance_id
+        if (
+            line.is_fee_tax
+            and line.normalized_category in ('amazon_fee', 'fba_fee')
+            and instance.settlement_fees_include_tax
+            and instance.amazon_pending_input_tax_account_id
+        ):
+            # AMAZON-V8 §3: Amazon's own explicit "Tax on fee" amount is input
+            # VAT, not more fee expense, so it takes precedence over the
+            # fee_category routing below and lands on the same Pending Input
+            # VAT account that fee VAT split out of an inclusive amount uses.
+            #
+            # Gated on the instance having actually turned fee VAT accounting
+            # on AND configured the account, deliberately. An instance that
+            # has done neither has not opted into input-VAT accounting at
+            # all, and for it the pre-V8 behaviour -- the tax riding along
+            # with its fee -- is both what it already does and what it means
+            # to do. Routing unconditionally would have changed posting for
+            # every installation, which AMAZON-V8 §9 forbids. The account
+            # test is redundant today -- a constraint already requires it
+            # whenever the flag is on -- but is kept so this never resolves
+            # an empty account if that constraint is ever relaxed.
+            return instance.amazon_pending_input_tax_account_id
         if line.normalized_category in ('amazon_fee', 'fba_fee') and line.fee_category:
             specific = FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY.get(line.fee_category)
             if specific and instance[specific]:
@@ -1712,16 +1753,21 @@ class AmazonSettlementReportLine(models.Model):
         ('refund_administration', 'Refund Administration Fee'),
         ('advertising', 'Advertising (PPC)'),
         ('cod_fee', 'COD Fee'),
+        ('shipping_chargeback', 'Shipping Chargeback'),
+        ('removal', 'Removal Fee'),
         ('other_amazon_fee', 'Other Amazon Fee'),
     ], index=True)
     is_fee_tax = fields.Boolean(
         'Tax on Fee', index=True,
-        help='Reporting-only label: this fee-category row\'s own Amazon '
-             'description is "Tax on fee". It does not change normalized_'
-             'category, fee_category, or which account the line posts to -- '
-             'those remain exactly what they would have been without this '
-             'label (AMAZON-DEV-001B). Not an indication that the amount is '
-             'recoverable input VAT.',
+        help='This fee-category row\'s own Amazon description is "Tax on fee", '
+             'so the amount is Amazon\'s explicit VAT figure rather than more '
+             'fee expense. It does not change normalized_category or '
+             'fee_category -- those stay exactly what the underlying fee would '
+             'have been, so the fee remains traceable -- but it does decide '
+             'where the line posts: such a line goes to the Pending Input VAT '
+             'Account instead of the fee account its category would otherwise '
+             'resolve to (AMAZON-V8). A line carrying this label is also never '
+             'VAT-split again, since its amount is already the VAT.',
     )
 
     amazon_order_record_id = fields.Many2one(
@@ -1812,21 +1858,35 @@ class AmazonSettlementReportLine(models.Model):
             # fee_category fallback 'other_amazon_fee' already uses, so no
             # new accounting destination is introduced by this label alone.
             return 'amazon_fee', 'cod_fee'
+        if detail_exact == 'shippingchargeback':
+            # AMAZON-V8 §2. Previously reached fee_category 'shipping_service'
+            # through the generic fee_evidence block below, which on this
+            # company resolved to the generic Amazon fee account because the
+            # optional Shipping/Service Fee Account is unset. It gets its own
+            # fee_category so it can be routed to the FBA fee account without
+            # moving any genuine shipping-service fee with it, and so the
+            # chargeback stays separable from that fee in reporting.
+            return 'amazon_fee', 'shipping_chargeback'
         # AMAZON-DEV-001B: a 'tax on fee' row is deliberately NOT intercepted
         # here. AMAZON-DEV-001's first attempt returned a fixed ('amazon_fee',
         # 'fee_tax') for every such row, which silently changed where a
         # storage-attached "Tax on fee" posts (it used to reach 'fba_fee'/
         # 'storage' via the amount_group check below) -- an unapproved
-        # accounting-destination change. The row is instead left to fall
-        # through to the SAME fee_evidence logic every other fee row already
-        # uses, so normalized_category/fee_category -- and therefore the
-        # account _account_for_line resolves -- are byte-for-byte whatever
-        # aca3f3b would have produced for this exact (amount_type,
-        # description) pair. The separate, reporting-only "is this a fee-tax
+        # accounting-destination change, unapproved at that time. The row is
+        # instead left to fall through to the SAME fee_evidence logic every
+        # other fee row already uses, so normalized_category/fee_category are
+        # byte-for-byte whatever aca3f3b would have produced for this exact
+        # (amount_type, description) pair. The separate "is this a fee-tax
         # row" label is computed independently by _is_fee_tax_description()
-        # and stored in its own column, never consulted by _account_for_line
-        # or FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY -- so it can never move an
-        # amount to a different account.
+        # and stored in its own column.
+        #
+        # AMAZON-V8 §3 changed what that label is used FOR, but not this:
+        # _classify still never intercepts the row, so normalized_category and
+        # fee_category stay exactly what the underlying fee would have been,
+        # which is what keeps the fee's own category and subtype traceable.
+        # The approved destination change lives entirely in _account_for_line,
+        # which now sends an is_fee_tax row to the Pending Input VAT account
+        # instead of the fee account its category would otherwise resolve to.
         fee_evidence = (
             'fee' in amount_group or 'fee' in detail
             or any(token in detail for token in ('commission', 'referral'))
@@ -1834,6 +1894,17 @@ class AmazonSettlementReportLine(models.Model):
         if fee_evidence:
             if any(token in detail for token in ('commission', 'referral')):
                 fee_category = 'referral_commission'
+            elif 'removal' in amount_group or 'removal' in detail:
+                # AMAZON-V8 §3. Amazon carries the removal wording only in
+                # amount-type ("FBA Removal Order: Return Fee"); the
+                # description is the generic "Base fee". So neither the
+                # storage test below nor the fba/fulfillment one matched it,
+                # and the removal fee principal fell through to
+                # 'other_amazon_fee' and the generic Amazon fee account.
+                # Tested inside fee_evidence so only genuine fee rows can
+                # reach it -- a removal reimbursement or a removal shipment
+                # row must not be pulled in by the word alone.
+                fee_category = 'removal'
             elif 'storage' in detail or 'storage' in amount_group:
                 fee_category = 'storage'
             elif 'refund' in detail:
@@ -1844,7 +1915,10 @@ class AmazonSettlementReportLine(models.Model):
                 fee_category = 'shipping_service'
             else:
                 fee_category = 'other_amazon_fee'
-            category = 'fba_fee' if fee_category in ('fba_fulfillment', 'storage') else 'amazon_fee'
+            category = (
+                'fba_fee' if fee_category in ('fba_fulfillment', 'storage', 'removal')
+                else 'amazon_fee'
+            )
             return category, fee_category
         if 'refund' in transaction:
             # The shipping charged to the customer and given back is still shipping
@@ -1869,15 +1943,15 @@ class AmazonSettlementReportLine(models.Model):
 
     @api.model
     def _is_fee_tax_description(self, description):
-        """Reporting-only: True for a row whose own description says it is
-        VAT charged on a fee ('Tax on fee', any case/whitespace variant).
+        """True for a row whose own description says it is VAT charged on a
+        fee ('Tax on fee', any case/whitespace variant).
 
-        Deliberately independent of _classify()/_account_for_line() -- this
-        never changes normalized_category, fee_category, or which account a
-        line posts to. It only sets a separate, filterable label so fee-tax
-        amounts stay identifiable in reporting without altering the exact
-        accounting destination aca3f3b already produces for the row (see
-        AMAZON-DEV-001B)."""
+        Still independent of _classify(): normalized_category and
+        fee_category stay whatever the underlying fee produced, so the fee
+        itself remains traceable. _account_for_line does consult the
+        resulting flag (AMAZON-V8 §3) to send the amount to the Pending Input
+        VAT Account, because an explicit tax figure is input VAT and not more
+        fee expense."""
         return ' '.join(str(description or '').strip().lower().split()) == 'tax on fee'
 
     @api.model

@@ -860,9 +860,14 @@ class TestCodAndFeeTaxClassification(TestShippingAndFeeAccounts):
         totals = self._amount_by_account(move)
         self.assertAlmostEqual(totals['720002'], 100.00)   # sales: Principal ONLY, COD excluded
         self.assertAlmostEqual(totals['720031'], 5.00)     # COD refund lands on its own account
-        # CODFee falls back to the generic fee account alongside Commission
-        # (no specific account configured for it in this test).
-        self.assertAlmostEqual(totals['720004'], -(15.00 + 3.50))
+        # Commission alone now reaches the generic fee account. AMAZON-DEV-001
+        # left CODFee falling back here beside it; AMAZON-V8 §2 superseded that
+        # by routing the merchant-billed COD fee to the FBA fee account as an
+        # approved accounting change. What this test still proves is its own
+        # subject: that customer-collected COD stays out of sales revenue and
+        # on its dedicated account, which is unaffected either way.
+        self.assertAlmostEqual(totals['720004'], -15.00)
+        self.assertAlmostEqual(totals['720005'], -3.50)    # CODFee -> FBA fee account
         self.assertEqual(settlement.gross_sales_amount, 100.00)
         # Balanced entry, nothing dropped or duplicated.
         self.assertAlmostEqual(sum(line.debit - line.credit for line in move.line_ids), 0.0)
