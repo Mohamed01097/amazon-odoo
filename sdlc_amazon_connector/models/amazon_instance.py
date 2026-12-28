@@ -518,6 +518,24 @@ class AmazonInstance(models.Model):
              'journal line partner, e.g. when advertising spend is tracked against '
              'a payable for this vendor.',
     )
+    amazon_advertising_policy = fields.Selection(
+        [
+            ('direct_expense', 'Direct Expense'),
+            ('vendor_bill_clearing', 'Vendor Bill Clearing'),
+        ],
+        string='Advertising Accounting Policy',
+        default='direct_expense', required=True,
+        help='Direct Expense books advertising spend straight to the Amazon Advertising '
+             'Account, which is the behaviour every installation has had so far and '
+             'stays the default.\n\n'
+             'Vendor Bill Clearing is for companies that already receive an Amazon '
+             'advertising vendor bill: the expense and its VAT are recognised by that '
+             'bill, so the settlement deduction must not book them a second time. The '
+             'settlement line instead debits the advertising vendor\'s payable account, '
+             'clearing the bill, and is reconcilable against it with standard Odoo '
+             'reconciliation. Requires the Advertising Vendor, and that vendor to have '
+             'a payable account.',
+    )
 
     # Defaults
     default_currency_id = fields.Many2one('res.currency', string='Default Currency')

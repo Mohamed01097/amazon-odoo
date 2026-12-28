@@ -118,6 +118,67 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
         if not self.env.user.has_group('sdlc_amazon_connector.group_amazon_manager'):
             raise UserError(_('Only Amazon managers can upload Date Range reports.'))
 
+    @api.model
+    def _money(self, text):
+        """Parse an Amazon report money/quantity cell, or None when absent.
+
+        None and 0.0 must stay distinguishable: an absent column carries no
+        evidence and may never be used to match, while a genuine 0.00 is
+        evidence like any other.
+        """
+        value = str(text or '').strip().replace(',', '')
+        if not value:
+            return None
+        negative = value.startswith('(') and value.endswith(')')
+        if negative:
+            value = value[1:-1]
+        value = re.sub(r'[^\d.\-]', '', value)
+        if not value or value in ('-', '.', '-.'):
+            return None
+        try:
+            amount = float(value)
+        except ValueError:
+            return None
+        return -amount if negative else amount
+
+    @api.model
+    def _event_evidence(self, row):
+        """Monetary/quantity evidence for one Date Range row.
+
+        AMAZON-V8 §7. The business key (settlement, type, order, SKU) cannot
+        separate two refund events for the same order and SKU, which is what
+        produced the reported 245.22 EGP misallocation. These optional
+        columns are what distinguishes them. They are read when the report
+        carries them and simply absent otherwise -- an older or trimmed
+        export still imports exactly as it did before, it just cannot
+        disambiguate a repeated event.
+        """
+        return {
+            'sales': self._money(row.get('product sales')),
+            'total': self._money(row.get('total')),
+            'quantity': self._money(row.get('quantity')),
+        }
+
+    @api.model
+    def _line_evidence_amount(self, line):
+        """The settlement line amount comparable with a Date Range row's
+        'product sales', or None when the line carries no such component.
+
+        Only the product-price component is comparable: Amazon reports
+        'product sales' per event, so a Principal/ItemPrice line is the one
+        line of an event whose own amount should equal it. A fee or shipping
+        component of the same event has no counterpart column and must never
+        be matched on amount, or it would match an unrelated event whose
+        product sales happen to equal this fee.
+        """
+        amount_group = (line.amount_type or '').strip().lower()
+        detail = (line.amount_description or '').strip().lower()
+        comparable = (
+            any(token in amount_group for token in ('itemprice', 'item price'))
+            and detail in ('principal', '')
+        )
+        return line.amount if comparable else None
+
     def _decode_file(self):
         self.ensure_one()
         if not self.file:
@@ -169,6 +230,71 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
             return True
         return False
 
+    def _resolve_line_stamp(self, line, events, instance):
+        """Pick the one transaction date that belongs to `line`, or False.
+
+        AMAZON-V8 §7, event-level matching. `events` are every Date Range row
+        sharing this line's business key, which for a repeated partial refund
+        is more than one genuine event with different dates.
+
+        Order of resolution, strictest evidence first:
+
+        1. One event, or several whose dates would all produce the identical
+           accounting outcome (same Cairo month, same side of the Cut-Off):
+           the date is not in question, so take the earliest for a stable,
+           reproducible result. This is the pre-V8 path and keeps repeated
+           uploads idempotent.
+        2. Otherwise the events disagree in a way that MOVES MONEY between
+           accounting periods, so a date may only be assigned on evidence
+           that identifies one specific event: the line's own product-price
+           amount against the event's reported product sales, and quantity
+           where both carry it. The match must be unique in both directions
+           -- one event matching this line, and no sibling line of the same
+           bucket matching that same event ambiguously.
+        3. No unique evidence: return False. The caller leaves the line
+           undated and counts it as ambiguous, which blocks journal
+           generation rather than guessing a period.
+
+        Deliberately never falls back to the earliest date at step 3, and
+        never consults CSV row order: both would silently decide an
+        accounting period on no evidence at all.
+        """
+        self.ensure_one()
+        stamps = [event['stamp'] for event in events]
+        if not self._is_ambiguous(stamps, instance):
+            return min(stamps)
+
+        amount = self._line_evidence_amount(line)
+        if amount is None:
+            return False
+        currency = line.currency_id or instance.company_id.currency_id
+        quantity = abs(line.quantity_purchased) if line.quantity_purchased else None
+
+        def comparable(event):
+            if event['sales'] is None:
+                return False
+            if currency.compare_amounts(abs(event['sales']), abs(amount)) != 0:
+                return False
+            if quantity and event['quantity'] not in (None, 0.0):
+                return abs(event['quantity']) == quantity
+            return True
+
+        matches = [event for event in events if comparable(event)]
+        if len(matches) != 1:
+            return False
+        # Two events with the same product sales are indistinguishable even
+        # though exactly one matched this line's amount -- resolving them
+        # would be a guess, so require the matched amount to be unique among
+        # the events as well.
+        same_amount = [
+            event for event in events
+            if event['sales'] is not None
+            and currency.compare_amounts(abs(event['sales']), abs(amount)) == 0
+        ]
+        if len(same_amount) != 1:
+            return False
+        return matches[0]['stamp']
+
     def action_import(self):
         self.ensure_one()
         self._check_manager_access()
@@ -194,7 +320,13 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
             # matched against the same four fields on each settlement line, scoped to
             # THIS instance only (see action_import's own line search below), so the
             # same settlement id under a different company/instance is never touched.
-            dates[(row['settlement id'], kind, row['order id'], row['sku'])].append(stamp)
+            #
+            # AMAZON-V8 §7: the key alone cannot separate two refund events for
+            # the same order and SKU, so each row keeps its own monetary
+            # evidence and the bucket holds events rather than bare dates.
+            event = self._event_evidence(row)
+            event['stamp'] = stamp
+            dates[(row['settlement id'], kind, row['order id'], row['sku'])].append(event)
         if not rows_used:
             raise UserError(_('No Order/Refund rows with a readable date were found.'))
 
@@ -207,7 +339,7 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
             ('report_id.settlement_id', 'in', settlement_ids),
             ('active', '=', True),
         ])
-        matched = skipped = unmatched = ambiguous = 0
+        matched = skipped = unmatched = ambiguous = event_matched = 0
         for line in lines:
             if not line._needs_transaction_date():
                 continue
@@ -215,8 +347,8 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
                 line.report_id.settlement_id, (line.transaction_type or '').strip().lower(),
                 line.amazon_order_id or line.order_id_ref, line.sku or '',
             )
-            stamps = dates.get(key)
-            if not stamps:
+            events = dates.get(key)
+            if not events:
                 unmatched += 1
                 continue
             if line.report_id._all_moves():
@@ -225,21 +357,31 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
                 # never retroactively redate a line a journal entry was built from.
                 skipped += 1
                 continue
-            if self._is_ambiguous(stamps, instance):
+            stamp = self._resolve_line_stamp(line, events, instance)
+            if not stamp:
                 ambiguous += 1
                 continue
-            line.transaction_date = min(stamps)
+            line.transaction_date = stamp
             matched += 1
+            if len(events) > 1 and self._is_ambiguous(
+                [event['stamp'] for event in events], instance
+            ):
+                event_matched += 1
         note = _(
             'Rows used: %(rows)s. Lines matched and dated: %(matched)s. '
             'Order/refund lines with no matching date-range row: %(unmatched)s. '
             'Skipped (already inside an accounting entry): %(skipped)s. '
             'Ambiguous (multiple candidate dates that would change the accounting month or '
-            'Cut-Off side -- left for manual review, no date assigned): %(ambiguous)s. '
+            'Cut-Off side, with no evidence identifying which event the line belongs to '
+            '-- left for manual review, no date assigned): %(ambiguous)s. '
+            'Of the matched lines, resolved to one specific event by its own monetary '
+            'evidence where the candidate dates did disagree about the accounting '
+            'period: %(event_matched)s. '
             'Unreadable date/time values: %(bad)s. '
             'Dates with no recognizable time zone, assumed UTC: %(assumed)s.',
             rows=rows_used, matched=matched, unmatched=unmatched, skipped=skipped,
-            ambiguous=ambiguous, bad=bad_dates, assumed=assumed,
+            ambiguous=ambiguous, event_matched=event_matched,
+            bad=bad_dates, assumed=assumed,
         )
         if hasattr(instance, 'message_post'):
             instance.message_post(body=note)

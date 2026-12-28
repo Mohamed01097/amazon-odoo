@@ -38,3 +38,4 @@ from . import test_opening_balance
 from . import test_v6_patch_integration
 from . import test_transaction_date
 from . import test_v8_cod_fee_and_explicit_tax
+from . import test_v8_monthly_clearing_and_aggregation

@@ -302,9 +302,9 @@ class AmazonPayout(models.Model):
                     settlement=settlement.settlement_id,
                 ))
             settlement._ensure_settlement_clearing_line()
-            if not settlement.clearing_move_line_id:
+            if not settlement._settlement_clearing_lines():
                 raise UserError(_(
-                    'Settlement %(settlement)s has no unique linked Amazon Clearing line.',
+                    'Settlement %(settlement)s has no Amazon Clearing line to settle against.',
                     settlement=settlement.settlement_id,
                 ))
             open_amount = settlement._settlement_clearing_residual()
@@ -511,9 +511,10 @@ class AmazonPayout(models.Model):
             raise UserError(_('Bank receipt and payout companies differ.'))
         clearing = self.instance_id.amazon_clearing_account_id
         if self.source == 'bank_transaction' and len(self.allocation_ids) > 1:
-            settlement_lines = self.allocation_ids.mapped(
-                'settlement_id.clearing_move_line_id'
-            ).filtered(lambda line: not line.reconciled)
+            settlement_lines = self.allocation_ids.settlement_id.browse()
+            for allocation in self.allocation_ids:
+                settlement_lines |= allocation.settlement_id._settlement_clearing_lines()
+            settlement_lines = settlement_lines.filtered(lambda line: not line.reconciled)
             receipt_line = self.allocation_ids[:1].receipt_clearing_move_line_id
             if settlement_lines and receipt_line and not receipt_line.reconciled:
                 (settlement_lines | receipt_line).with_context(
@@ -521,16 +522,31 @@ class AmazonPayout(models.Model):
                 ).reconcile()
         else:
             for allocation in self.allocation_ids:
-                settlement_line = allocation.settlement_id.clearing_move_line_id
+                # AMAZON-V8 §5: a monthly-Clearing settlement offers one line
+                # per accounting month, so the receipt is reconciled against
+                # all of them at once. Odoo's own partial reconciliation
+                # distributes the receipt across them, which is why they can
+                # be handed over as one set rather than matched pairwise.
+                settlement_lines = allocation.settlement_id._settlement_clearing_lines()
                 receipt_line = allocation.receipt_clearing_move_line_id
                 if not receipt_line or receipt_line.move_id != self.receipt_move_id:
                     raise UserError(_('The exact payout clearing line is missing.'))
-                if settlement_line.account_id != clearing or receipt_line.account_id != clearing:
+                if not settlement_lines:
+                    raise UserError(_(
+                        'Settlement %(settlement)s has no Amazon Clearing line to settle against.',
+                        settlement=allocation.settlement_id.settlement_id,
+                    ))
+                if any(line.account_id != clearing for line in settlement_lines) or (
+                    receipt_line.account_id != clearing
+                ):
                     raise UserError(_('Both lines must use the configured Amazon Clearing Account.'))
-                if settlement_line.company_id != self.company_id or receipt_line.company_id != self.company_id:
+                if any(
+                    line.company_id != self.company_id for line in settlement_lines
+                ) or receipt_line.company_id != self.company_id:
                     raise UserError(_('Clearing lines must belong to the payout company.'))
-                if not settlement_line.reconciled and not receipt_line.reconciled:
-                    (settlement_line | receipt_line).with_context(
+                open_lines = settlement_lines.filtered(lambda line: not line.reconciled)
+                if open_lines and not receipt_line.reconciled:
+                    (open_lines | receipt_line).with_context(
                         no_exchange_difference=True,
                     ).reconcile()
         self.write({
@@ -677,16 +693,31 @@ class AmazonPayoutAllocation(models.Model):
     )
     def _compute_reconciled_amount(self):
         for allocation in self:
-            settlement_line = allocation.settlement_clearing_move_line_id
+            # AMAZON-V8 §5: a monthly-Clearing settlement has one Clearing
+            # line per accounting month and so no single representative line;
+            # the reconciled amount is then every partial between the receipt
+            # line and ANY of those monthly lines. The stored single-line
+            # field is still used where there is one, which keeps settlements
+            # created under the previous policy computing exactly as before.
+            settlement_lines = (
+                allocation.settlement_clearing_move_line_id
+                or allocation.settlement_id._settlement_clearing_lines()
+            )
             receipt_line = allocation.receipt_clearing_move_line_id
-            partials = (
-                settlement_line.matched_credit_ids
-                | settlement_line.matched_debit_ids
-                | receipt_line.matched_credit_ids
-                | receipt_line.matched_debit_ids
-            ).filtered(lambda partial: {
-                partial.debit_move_id.id, partial.credit_move_id.id,
-            } == {settlement_line.id, receipt_line.id}) if settlement_line and receipt_line else self.env['account.partial.reconcile']
+            if settlement_lines and receipt_line:
+                settlement_ids = set(settlement_lines.ids)
+                partials = (
+                    settlement_lines.matched_credit_ids
+                    | settlement_lines.matched_debit_ids
+                    | receipt_line.matched_credit_ids
+                    | receipt_line.matched_debit_ids
+                ).filtered(lambda partial: {
+                    partial.debit_move_id.id, partial.credit_move_id.id,
+                } <= (settlement_ids | {receipt_line.id}) and receipt_line.id in {
+                    partial.debit_move_id.id, partial.credit_move_id.id,
+                })
+            else:
+                partials = self.env['account.partial.reconcile']
             allocation.reconciled_amount = sum(partials.mapped('amount'))
             allocation.remaining_amount = max(
                 allocation.allocated_amount - allocation.reconciled_amount, 0.0,
@@ -787,34 +818,57 @@ class AmazonSettlementPayout(models.Model):
                 else:
                     settlement.payout_state = 'matched'
 
+    def _settlement_clearing_lines(self):
+        """Every Amazon Clearing journal item that IS this settlement's payout
+        evidence, across all of its entries.
+
+        AMAZON-V8 §5: under the approved monthly-Clearing policy a settlement
+        has one Clearing line per accounting month rather than a single line
+        in its final month, and a payout settles against all of them
+        together. The opening-balance closing entry is excluded -- its
+        Clearing line removes money that already sits in the company opening
+        balance, so consuming it as payout evidence would reconcile the
+        payout against the wrong thing and leave real Clearing open.
+        """
+        self.ensure_one()
+        clearing = self.instance_id.amazon_clearing_account_id
+        if not clearing:
+            return self.env['account.move.line']
+        moves = self._all_moves().filtered(lambda move: not move.amazon_opening_closing)
+        return moves.line_ids.filtered(lambda line: line.account_id == clearing)
+
     def _ensure_settlement_clearing_line(self):
+        """Link the representative Clearing line, where there is exactly one.
+
+        Kept for the single-line case, which is every settlement under the
+        pre-V8 policy and any single-month settlement. A monthly-Clearing
+        settlement spanning several months deliberately leaves this empty:
+        there is no one representative line, and callers use
+        _settlement_clearing_lines() instead.
+        """
         for settlement in self:
             if settlement.clearing_move_line_id:
                 continue
             if not settlement.account_move_id or not settlement.instance_id.amazon_clearing_account_id:
                 continue
-            lines = settlement.account_move_id.line_ids.filtered(
-                lambda line: line.account_id == settlement.instance_id.amazon_clearing_account_id
-            )
+            lines = settlement._settlement_clearing_lines()
             if len(lines) == 1:
                 settlement.clearing_move_line_id = lines
         return self.mapped('clearing_move_line_id')
 
     def _settlement_clearing_residual(self):
+        """Total still open across every Clearing line of this settlement."""
         self.ensure_one()
-        line = self.clearing_move_line_id
-        if not line and self.account_move_id and self.instance_id.amazon_clearing_account_id:
-            candidates = self.account_move_id.line_ids.filtered(
-                lambda candidate: (
-                    candidate.account_id == self.instance_id.amazon_clearing_account_id
-                )
-            )
-            line = candidates if len(candidates) == 1 else self.env['account.move.line']
-        if not line:
+        lines = self._settlement_clearing_lines()
+        if not lines:
             return 0.0
-        if line.currency_id == self.currency_id:
-            return abs(line.amount_residual_currency)
-        return abs(line.amount_residual)
+        # Summed as signed residuals and made absolute once at the end: a
+        # settlement whose months genuinely run in opposite directions (a
+        # month of net refunds against a month of net sales) must net out,
+        # not add up to more than the settlement ever owed.
+        if all(line.currency_id == self.currency_id for line in lines):
+            return abs(sum(lines.mapped('amount_residual_currency')))
+        return abs(sum(lines.mapped('amount_residual')))
 
     def action_create_accounting_entry(self):
         result = super().action_create_accounting_entry()

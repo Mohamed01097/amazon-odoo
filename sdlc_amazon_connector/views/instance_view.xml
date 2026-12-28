@@ -130,6 +130,7 @@
                             <field name="amazon_storage_fee_account_id"/>
                             <field name="amazon_advertising_account_id"/>
                             <field name="amazon_advertising_partner_id"/>
+                            <field name="amazon_advertising_policy"/>
                             <field name="amazon_refund_fee_account_id"/>
                             <field name="amazon_shipping_service_fee_account_id"/>
                             <field name="amazon_reimbursement_account_id"/>

@@ -16,6 +16,13 @@ class AccountMoveInherit(models.Model):
              '"Split Entries by Month" there can be several such entries per settlement, '
              'each pointing back here; see amazon.settlement.report.account_move_ids.',
     )
+    amazon_opening_closing = fields.Boolean(
+        'Closes Amazon Opening Balance', readonly=True, copy=False,
+        help='Set on the one entry that removes a settlement\'s pre-Cut-Off portion '
+             'from Amazon Clearing because it already sits in the company opening '
+             'balance. Its Clearing line is an opening-balance correction, not payout '
+             'evidence, so payout reconciliation must never consume it.',
+    )
     amazon_order_ref = fields.Char('Amazon Order ID')
     amazon_invoice_number = fields.Char('Amazon Invoice Number')
     is_amazon_invoice = fields.Boolean('Amazon Invoice', default=False)

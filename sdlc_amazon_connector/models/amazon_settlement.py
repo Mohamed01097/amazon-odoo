@@ -553,6 +553,18 @@ class AmazonSettlementReport(models.Model):
             # whenever the flag is on -- but is kept so this never resolves
             # an empty account if that constraint is ever relaxed.
             return instance.amazon_pending_input_tax_account_id
+        if (
+            line.fee_category == 'advertising'
+            and instance.amazon_advertising_policy == 'vendor_bill_clearing'
+        ):
+            # AMAZON-V8 §4: the advertising vendor bill already recognised
+            # this spend as expense and already recognised its VAT, so the
+            # settlement deduction is the PAYMENT of that bill, not a second
+            # expense. It therefore debits the vendor's payable account and
+            # clears against the bill, rather than hitting the advertising
+            # expense account again. Advertising is already excluded from
+            # inclusive fee-VAT splitting, so no VAT is duplicated either.
+            return self._advertising_payable_account()
         if line.normalized_category in ('amazon_fee', 'fba_fee') and line.fee_category:
             specific = FEE_ACCOUNT_FIELD_BY_FEE_CATEGORY.get(line.fee_category)
             if specific and instance[specific]:
@@ -686,13 +698,56 @@ class AmazonSettlementReport(models.Model):
                     count=len(undated), order=undated[:1].amazon_order_id or undated[:1].order_id_ref,
                 ))
 
+        if instance.amazon_advertising_policy == 'vendor_bill_clearing' and any(
+            line.fee_category == 'advertising' for line in lines
+        ):
+            if not instance.amazon_advertising_partner_id:
+                errors.append(_(
+                    'Advertising uses Vendor Bill Clearing, which books the deduction '
+                    'against the advertising vendor\'s payable; configure the '
+                    'Advertising Vendor first.'
+                ))
+            elif not self._advertising_payable_account():
+                errors.append(_(
+                    'Advertising vendor %(partner)s has no payable account in this '
+                    'company, so the advertising deduction has no payable to clear.',
+                    partner=instance.amazon_advertising_partner_id.display_name,
+                ))
+
         pre_lines = self._pre_cutoff_lines()
         if (instance.settlement_split_by_month or pre_lines) and (self.deposit_date or self.settlement_end_date):
             default_day = (self.deposit_date or self.settlement_end_date).date()
-            if (len(self._accounting_month_groups(default_day)) > 1 or pre_lines) and not instance.amazon_month_carry_account_id:
+            # AMAZON-V8 §5: under the approved monthly-Clearing policy each
+            # month's entry balances against its own Amazon Clearing line, so
+            # no carry between months exists and the Month Carry Account is
+            # only still needed to close a pre-Cut-Off opening-balance
+            # portion. Under the pre-V8 policy it is still required for any
+            # multi-month settlement, since there the earlier months balance
+            # against it.
+            needs_carry = bool(pre_lines) or (
+                not self._monthly_clearing_applies()
+                and len(self._accounting_month_groups(default_day)) > 1
+            )
+            if needs_carry and not instance.amazon_month_carry_account_id:
                 errors.append(_(
                     'This settlement spans more than one calendar month, or has a pre-Cut-Off '
                     'opening-balance portion to close; configure the Month Carry Account first.'
+                ))
+            if pre_lines and self.currency_id != self.company_id.currency_id:
+                # The opening-balance carry is derived from a company-currency
+                # figure, so its foreign-currency counterpart cannot be stated
+                # correctly here. Refusing is the only safe answer: silently
+                # posting a wrong amount_currency would misstate the opening
+                # balance in the settlement currency while still appearing to
+                # balance in company currency.
+                errors.append(_(
+                    'This settlement is in %(settlement)s while the company books in '
+                    '%(company)s, and it has a pre-Cut-Off opening-balance portion. That '
+                    'combination is not supported: the opening-balance amount cannot be '
+                    'stated reliably in %(settlement)s. Book this settlement in the '
+                    'company currency, or move the Cut-Off so no transaction precedes it.',
+                    settlement=self.currency_id.name,
+                    company=self.company_id.currency_id.name,
                 ))
 
         for line in lines:
@@ -872,44 +927,233 @@ class AmazonSettlementReport(models.Model):
             and not line.is_fee_tax
         )
 
-    def _split_tax_inclusive_values(self, line, values):
-        """Split a VAT-inclusive journal line into net amount + VAT lines.
+    def _line_tax_treatment(self, line):
+        """How `line` is taxed, as (treatment, tax_account, ambiguous).
 
-        Handles both directions with the same net/VAT-remainder arithmetic:
-        sales-side (_tax_inclusive_applies, VAT to the Amazon Tax Account)
-        and fee-side (_fee_vat_applies, VAT to the Pending Input VAT
-        Account) -- the two applicability checks are mutually exclusive by
-        category, so at most one ever applies to a given line. Rounds the
-        net amount in company currency and derives VAT as the exact
-        remainder (balance - net), so net + VAT always equals the original
-        balance with no rounding residual, and the original Amazon Clearing
-        line (never passed through this method) is unaffected -- the
-        settlement's total balance invariant is preserved.
+        treatment is 'gross' for an amount posted as reported, 'fee_vat' for
+        a VAT-inclusive fee whose VAT belongs in Pending Input VAT, or
+        'sales_vat' for a VAT-inclusive sale/refund/shipping/promotion
+        amount whose VAT belongs in the Amazon Tax Account.
+
+        Separating the decision from the arithmetic is what lets VAT be
+        computed on a whole group's gross (AMAZON-V8 §6) rather than line by
+        line: lines can be bucketed by treatment first, and the rounding
+        applied once per bucket afterwards.
         """
         self.ensure_one()
         instance = self.instance_id
-        fee_vat = self._fee_vat_applies(line)
-        if fee_vat:
-            applies, ambiguous = True, False
+        if self._fee_vat_applies(line):
             tax_account = instance.amazon_pending_input_tax_account_id
             if not tax_account:
                 raise UserError(_(
                     'Pending Input VAT Account is required when Amazon fees include VAT.'
                 ))
-        else:
-            applies, ambiguous = self._tax_inclusive_applies(line)
-            tax_account = instance.amazon_tax_account_id
+            return 'fee_vat', tax_account, False
+        applies, ambiguous = self._tax_inclusive_applies(line)
         if not applies:
-            return [values], ambiguous
-        if not fee_vat and not tax_account:
+            return 'gross', self.env['account.account'], ambiguous
+        tax_account = instance.amazon_tax_account_id
+        if not tax_account:
             raise UserError(_(
                 'Amazon Tax Account is required when Amazon prices include VAT.'
             ))
-        divisor = 1.0 + instance.settlement_tax_rate / 100.0
+        return 'sales_vat', tax_account, ambiguous
+
+    def _group_tax(self, gross):
+        """VAT contained in `gross`, by the accountant-approved calculation.
+
+        Tax = ROUND(Gross x rate / (100 + rate)) and Net = Gross - Tax, with
+        the rounding applied once to the group's gross total rather than to
+        each line (AMAZON-V8 §6). Deriving Net by subtraction is what keeps
+        Net + Tax exactly equal to Gross, so a group can never introduce a
+        rounding residual that would unbalance the entry or need an
+        artificial rounding expense.
+
+        Works unchanged for a negative gross -- a group of refunds yields a
+        negative tax of the same magnitude -- because the currency's own
+        rounding is symmetric about zero, so signs are preserved rather than
+        special-cased.
+        """
+        self.ensure_one()
+        rate = self.instance_id.settlement_tax_rate
+        return self.company_id.currency_id.round(gross * rate / (100.0 + rate))
+
+    def _group_move_line_values(self, group_lines, group_date):
+        """Journal items for one accounting month, aggregated.
+
+        Returns (values_list, ambiguous_count).
+
+        AMAZON-V8 §6 and §8 are the same grouping seen from two sides, so
+        they are done in one pass. Lines are collected into buckets of
+        genuinely compatible accounting dimensions -- same account, partner,
+        currency and tax treatment -- and each bucket becomes ONE journal
+        item instead of one per settlement row. That is what takes an entry
+        from thousands of items to a couple of dozen.
+
+        Dimensions are never merged to chase a line count: the bucket key
+        carries every dimension that changes an amount's accounting or tax
+        meaning, so two amounts only ever combine when posting them together
+        is indistinguishable from posting them apart. Tax treatment is part
+        of that key, which is what keeps explicit-tax, tax-exempt and
+        VAT-inclusive amounts in separate buckets.
+
+        The settlement's own lines are untouched and remain the audit trail;
+        each aggregated item names its category and how many rows it covers,
+        and every entry still points back to this settlement.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        company_currency = self.company_id.currency_id
+        buckets = {}
+        order = []
+        ambiguous_count = 0
+        for line in group_lines:
+            values = self._accounting_move_line_values(line, group_date)
+            treatment, tax_account, ambiguous = self._line_tax_treatment(line)
+            ambiguous_count += int(ambiguous)
+            # An invoice-aware line is booked against ONE specific posted
+            # customer document's receivable, and has to stay reconcilable
+            # against that document. Two lines settling two different
+            # invoices of the same partner share an account and a partner,
+            # so an account-and-partner key would merge them into a single
+            # journal item and destroy the per-invoice reconciliation the
+            # invoice-aware strategy exists to provide. Such lines are
+            # therefore keyed individually and never aggregated: correct
+            # reconciliation outranks a lower line count.
+            per_invoice = (
+                instance.settlement_accounting_strategy == 'invoice_aware'
+                and line.normalized_category in INVOICE_FINANCIAL_CATEGORIES
+            )
+            key = (
+                values['account_id'], values.get('partner_id') or False,
+                values.get('currency_id') or False, treatment, tax_account.id,
+                line.id if per_invoice else False,
+            )
+            if key not in buckets:
+                buckets[key] = {
+                    'balance': 0.0, 'amount_currency': 0.0, 'count': 0,
+                    'categories': set(), 'tax_account': tax_account,
+                    'treatment': treatment, 'values': values,
+                }
+                order.append(key)
+            bucket = buckets[key]
+            bucket['balance'] += values['debit'] - values['credit']
+            bucket['amount_currency'] += values.get('amount_currency', 0.0)
+            bucket['count'] += 1
+            bucket['categories'].add(line.normalized_category)
+
+        values_list = []
+        tax_totals = {}
+        rate = self.instance_id.settlement_tax_rate
+        for key in order:
+            bucket = buckets[key]
+            foreign = bool(bucket['values'].get('currency_id'))
+            gross = company_currency.round(bucket['balance'])
+            gross_currency = bucket['amount_currency']
+            taxed = bucket['treatment'] != 'gross'
+            tax = self._group_tax(gross) if taxed else 0.0
+            net = gross - tax
+            # The foreign-currency amount is split by the same formula and,
+            # like the company-currency one, takes its net by subtraction so
+            # the two parts always add back to the reported amount exactly.
+            tax_currency = (
+                self.currency_id.round(gross_currency * rate / (100.0 + rate))
+                if taxed and foreign else 0.0
+            )
+            net_currency = gross_currency - tax_currency
+            if not company_currency.is_zero(tax):
+                totals = tax_totals.setdefault(bucket['tax_account'].id, {
+                    'balance': 0.0, 'amount_currency': 0.0,
+                    'account': bucket['tax_account'], 'foreign': foreign,
+                    'currency_id': bucket['values'].get('currency_id'),
+                    'partner_id': bucket['values'].get('partner_id') or False,
+                })
+                totals['balance'] += tax
+                totals['amount_currency'] += tax_currency
+                if totals['partner_id'] != (bucket['values'].get('partner_id') or False):
+                    # Buckets with different partners contribute to the same
+                    # VAT account: no single partner describes the combined
+                    # line, so it carries none rather than an arbitrary one.
+                    totals['partner_id'] = False
+            item = dict(
+                bucket['values'],
+                name=self._aggregated_line_name(bucket),
+                debit=max(net, 0.0), credit=max(-net, 0.0),
+            )
+            if foreign:
+                item['amount_currency'] = net_currency
+            if company_currency.is_zero(net) and (not foreign or self.currency_id.is_zero(net_currency)):
+                # A bucket that nets to nothing in every currency it carries
+                # has no accounting effect; emitting a 0/0 item would only
+                # add noise to the entry.
+                continue
+            values_list.append(item)
+
+        for totals in tax_totals.values():
+            balance = company_currency.round(totals['balance'])
+            if company_currency.is_zero(balance):
+                continue
+            tax_item = {
+                'name': _('Amazon Settlement %(settlement)s | VAT %(account)s',
+                          settlement=self.settlement_id,
+                          account=totals['account'].display_name),
+                'account_id': totals['account'].id,
+                'partner_id': totals['partner_id'],
+                'debit': max(balance, 0.0), 'credit': max(-balance, 0.0),
+            }
+            if totals['foreign']:
+                tax_item.update({
+                    'currency_id': totals['currency_id'],
+                    'amount_currency': totals['amount_currency'],
+                })
+            values_list.append(tax_item)
+        return values_list, ambiguous_count
+
+    def _aggregated_line_name(self, bucket):
+        """Label for an aggregated journal item.
+
+        Names the settlement and the categories rolled into the item, and how
+        many settlement rows it covers, so the item can be traced back to its
+        source without opening the settlement.
+
+        A bucket that combined nothing keeps the original line's own label --
+        aggregation should not cost descriptive detail where there was
+        nothing to combine, which is also what keeps per-invoice lines under
+        the invoice-aware strategy as readable as they were before V8.
+        """
+        self.ensure_one()
+        if bucket['count'] == 1:
+            return bucket['values']['name']
+        categories = ', '.join(sorted(
+            category.replace('_', ' ').title() for category in bucket['categories']
+        ))
+        return _(
+            'Amazon Settlement %(settlement)s | %(categories)s | %(count)s line(s)',
+            settlement=self.settlement_id, categories=categories, count=bucket['count'],
+        )
+
+    def _split_tax_inclusive_values(self, line, values):
+        """Split one VAT-inclusive journal line into net amount + VAT lines.
+
+        Handles both directions: sales-side (VAT to the Amazon Tax Account)
+        and fee-side (VAT to the Pending Input VAT Account).
+
+        Since AMAZON-V8 §6 the entry builder groups lines and applies the
+        rounding once per group, so this single-line path is no longer what
+        builds an entry. It is kept because a single line is simply a group
+        of one, and it now shares _line_tax_treatment and _group_tax with
+        the group path rather than repeating the arithmetic -- two
+        independent VAT roundings in one module is exactly how the two
+        would silently drift apart.
+        """
+        self.ensure_one()
+        treatment, tax_account, ambiguous = self._line_tax_treatment(line)
+        if treatment == 'gross':
+            return [values], ambiguous
         company_currency = self.company_id.currency_id
         balance = values['debit'] - values['credit']
-        net = company_currency.round(balance / divisor)
-        tax = balance - net
+        tax = self._group_tax(balance)
+        net = balance - tax
         if company_currency.is_zero(tax):
             return [values], False
         net_values = dict(values, debit=max(net, 0.0), credit=max(-net, 0.0))
@@ -922,10 +1166,76 @@ class AmazonSettlementReport(models.Model):
             debit=max(tax, 0.0), credit=max(-tax, 0.0),
         )
         if 'amount_currency' in values:
-            net_ac = self.currency_id.round(values['amount_currency'] / divisor)
-            net_values['amount_currency'] = net_ac
-            tax_values['amount_currency'] = values['amount_currency'] - net_ac
+            rate = self.instance_id.settlement_tax_rate
+            tax_ac = self.currency_id.round(
+                values['amount_currency'] * rate / (100.0 + rate))
+            net_values['amount_currency'] = values['amount_currency'] - tax_ac
+            tax_values['amount_currency'] = tax_ac
         return [net_values, tax_values], False
+
+    def _advertising_payable_account(self):
+        """The advertising vendor's payable account, or an empty recordset.
+
+        Read from the vendor record itself rather than a separate setting, so
+        the settlement deduction lands on exactly the account its vendor bill
+        credited -- which is what lets the two reconcile with ordinary Odoo
+        reconciliation. Returning empty when the vendor or its payable is
+        missing lets the existing "no account mapping" validation block entry
+        creation, rather than silently falling back to the expense account
+        and double-counting the spend.
+        """
+        self.ensure_one()
+        partner = self.instance_id.amazon_advertising_partner_id
+        if not partner:
+            return self.env['account.account']
+        return partner.with_company(self.company_id).property_account_payable_id
+
+    def _clearing_line_values(self, balance, amount_currency, group_date=False):
+        """One Amazon Clearing journal item for `balance`.
+
+        `group_date` is set only for a per-month line under the approved
+        monthly-Clearing policy, and only labels it -- the entry's own date
+        is what decides the accounting period.
+        """
+        self.ensure_one()
+        label = (
+            _('Amazon Clearing %(month)s', month=group_date.strftime('%Y-%m'))
+            if group_date else _('Amazon Clearing')
+        )
+        values = {
+            'name': _('Amazon Settlement %(settlement)s | %(label)s',
+                      settlement=self.settlement_id, label=label),
+            'account_id': self.instance_id.amazon_clearing_account_id.id,
+            'debit': max(balance, 0.0),
+            'credit': max(-balance, 0.0),
+        }
+        if self.currency_id != self.company_id.currency_id:
+            values.update({
+                'currency_id': self.currency_id.id,
+                'amount_currency': amount_currency,
+            })
+        return values
+
+    def _monthly_clearing_applies(self):
+        """True when this settlement follows the approved monthly-Clearing
+        policy: every monthly entry carries its own Amazon Clearing line, so
+        the Clearing account reflects the real accounting month of the
+        underlying transactions (AMAZON-V8 §5).
+
+        Gated on the two settings that together ARE that policy -- entries
+        split by Cairo calendar month, and those months decided by the real
+        Amazon transaction date rather than the settlement's payout date.
+        An instance using only one of them has not adopted the policy, and
+        keeps the previous behaviour where the latest month holds the single
+        Clearing line and earlier months balance through the carry account.
+        That is what keeps historical settlements, generated under the old
+        policy, readable and reconcilable exactly as they were.
+        """
+        self.ensure_one()
+        instance = self.instance_id
+        return bool(
+            instance.settlement_split_by_month and instance.settlement_use_transaction_date
+        )
 
     def _accounting_month_groups(self, default_date):
         """Return [(entry_date, lines)], ordered by month.
@@ -984,12 +1294,8 @@ class AmazonSettlementReport(models.Model):
         group_values = []
         ambiguous_tax_suppressions = 0
         for group_date, group_lines in self._accounting_month_groups(move_date):
-            values_list = []
-            for line in group_lines:
-                line_values, ambiguous = self._split_tax_inclusive_values(
-                    line, self._accounting_move_line_values(line, group_date))
-                values_list.extend(line_values)
-                ambiguous_tax_suppressions += int(ambiguous)
+            values_list, ambiguous = self._group_move_line_values(group_lines, group_date)
+            ambiguous_tax_suppressions += ambiguous
             group_values.append((group_date, values_list))
         component_values = [values for _date, values_list in group_values for values in values_list]
         company_currency = self.company_id.currency_id
@@ -1074,6 +1380,10 @@ class AmazonSettlementReport(models.Model):
             if move.state != 'draft':
                 raise UserError(_('Settlement accounting entry was not created in draft.'))
         else:
+            # Under the approved monthly-Clearing policy each month carries
+            # its own Amazon Clearing line; see _monthly_clearing_applies and
+            # the allocation inside the loop below. Otherwise:
+            #
             # The latest month carries the single Amazon Clearing line (payout
             # evidence stays exactly one line across the whole settlement);
             # every earlier month balances on its own against the Month Carry
@@ -1095,6 +1405,28 @@ class AmazonSettlementReport(models.Model):
                 sum(v.get('amount_currency', 0.0) for v in values_list) for _d, values_list in group_values
             ]
             last = len(group_values) - 1
+            if self._monthly_clearing_applies():
+                # The monthly Clearing lines replace exactly one line, so
+                # their total must come to exactly what that single line
+                # would have been -- the pre-Cut-Off portion included, since
+                # the opening entry subtracts that again afterwards just as
+                # it always did. Checked rather than trusted: a silent
+                # decomposition error here would under- or over-state the
+                # Clearing account and break payout reconciliation by the
+                # difference, which is precisely the defect this check was
+                # added after finding.
+                monthly_total = -sum(balances) + pre_balance
+                if company_currency.compare_amounts(
+                    monthly_total, clearing_balance,
+                ) != 0:
+                    raise UserError(_(
+                        'Monthly Amazon Clearing allocation does not reconcile to the '
+                        'settlement total. Allocated: %(allocated)s; expected: %(expected)s; '
+                        'difference: %(difference)s.',
+                        allocated=monthly_total,
+                        expected=clearing_balance,
+                        difference=monthly_total - clearing_balance,
+                    ))
 
             def carry_line(label, balance, amount_currency):
                 vals = {
@@ -1119,6 +1451,7 @@ class AmazonSettlementReport(models.Model):
                 clearing_id = self.instance_id.amazon_clearing_account_id.id
                 moves |= Move.create(dict(
                     base_vals,
+                    amazon_opening_closing=True,
                     date=self.instance_id.settlement_accounting_cutoff_date - timedelta(days=1),
                     ref=_('Amazon Settlement %s (closes opening balance)', self.settlement_id),
                     line_ids=[
@@ -1131,9 +1464,37 @@ class AmazonSettlementReport(models.Model):
                         }),
                     ],
                 ))
+            monthly_clearing = self._monthly_clearing_applies()
             for index, (group_date, values_list) in enumerate(group_values):
                 lines = [Command.create(values) for values in values_list]
-                if index == last:
+                if monthly_clearing:
+                    # AMAZON-V8 §5. Each month settles against its own Amazon
+                    # Clearing line for exactly that month's own balance, so
+                    # the Clearing account shows the month the money was
+                    # actually earned instead of deferring everything to the
+                    # month the settlement happened to close in.
+                    #
+                    # The earliest in-period month additionally carries the
+                    # pre-Cut-Off portion, against the carry account, exactly
+                    # as the single pre-V8 Clearing line did. That portion is
+                    # already in the company opening balance and is removed
+                    # again by the opening-balance entry, so without it here
+                    # the settlement's total Clearing would come to less than
+                    # the payout by precisely that amount. It goes to the
+                    # earliest month because pre-Cut-Off money predates every
+                    # in-period month; it nets to zero against the opening
+                    # entry, so no month's own figure is distorted.
+                    opening = pre_balance if index == 0 else 0.0
+                    opening_currency = pre_balance if index == 0 else 0.0
+                    lines.append(Command.create(self._clearing_line_values(
+                        -balances[index] + opening,
+                        -currencies[index] + opening_currency,
+                        group_date,
+                    )))
+                    if opening:
+                        lines.append(carry_line(
+                            _('Opening Balance Carry'), -opening, -opening_currency))
+                elif index == last:
                     lines.append(Command.create(clearing_values))
                     lines.append(carry_line(
                         _('Month Carry'), sum(balances[:last]) - pre_balance,
