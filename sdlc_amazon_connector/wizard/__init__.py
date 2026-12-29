@@ -5,3 +5,4 @@ from . import import_order_by_id_wizard
 from . import manual_settlement_upload_wizard
 from . import opening_balance_wizard
 from . import date_range_upload_wizard
+from . import vat_closing_wizard

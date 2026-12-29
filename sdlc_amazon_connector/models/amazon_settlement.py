@@ -664,6 +664,11 @@ class AmazonSettlementReport(models.Model):
                     settlement.settlement_id,
                 ))
             for line in settlement.line_ids:
+                # A line created without its raw Amazon fields (manual or
+                # synthetic) cannot be re-derived: keep what it already has
+                # rather than downgrading it to unknown.
+                if not (line.amazon_transaction_type_raw and line.amazon_amount_type_raw):
+                    continue
                 category, fee_category = line_model._classify(
                     line.amazon_transaction_type_raw, line.amazon_amount_type_raw,
                     line.amount_description, line.promotion_id, line.amount,
@@ -1535,6 +1540,15 @@ class AmazonSettlementReport(models.Model):
         if existing_move_id:
             self.invalidate_recordset(['account_move_id'])
             return self.action_view_accounting_entry()
+
+        # AMAZON-V9.4: a settlement imported before a classification fix keeps
+        # its stale categories until somebody presses Reclassify Lines, and
+        # the entry then books e.g. a removal return fee on the commission
+        # account. With no entry yet the lines are safe to re-derive from
+        # their raw Amazon fields, so do it here rather than relying on a
+        # button nobody knows to press.
+        if not self._all_moves():
+            self.action_reclassify_lines()
 
         errors = self._accounting_validation_errors()
         if errors:

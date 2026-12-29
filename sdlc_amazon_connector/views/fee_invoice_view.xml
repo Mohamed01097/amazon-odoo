@@ -1,0 +1,43 @@
+<odoo>
+    <record id="amazon_instance_form_fee_invoice" model="ir.ui.view">
+        <field name="name">amazon.instance.form.fee.invoice</field>
+        <field name="model">amazon.instance</field>
+        <field name="inherit_id" ref="amazon_instance_form"/>
+        <field name="arch" type="xml">
+            <field name="amazon_shipping_service_fee_account_id" position="after">
+                <field name="amazon_fee_invoice_clearing_account_id"/>
+                <field name="amazon_fee_supplier_partner_id"/>
+                <field name="amazon_recoverable_input_tax_account_id"/>
+            </field>
+        </field>
+    </record>
+
+    <record id="amazon_move_form_fee_invoice" model="ir.ui.view">
+        <field name="name">account.move.form.amazon.fee.invoice</field>
+        <field name="model">account.move</field>
+        <field name="inherit_id" ref="account.view_move_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//header" position="inside">
+                <button name="action_close_fee_invoice" type="object"
+                        string="Close Amazon Fee Invoice" class="btn-primary"
+                        invisible="not amazon_fee_invoice_instance_id or state != 'posted' or amazon_fee_close_move_id or amazon_fee_vat_transferred"
+                        groups="sdlc_amazon_connector.group_amazon_manager"/>
+                <button name="action_transfer_fee_vat" type="object"
+                        string="Release Fee VAT" 
+                        invisible="not amazon_fee_invoice_instance_id or state != 'posted' or amazon_fee_close_move_id or amazon_fee_vat_transferred"
+                        groups="sdlc_amazon_connector.group_amazon_manager"/>
+            </xpath>
+            <xpath expr="//group[@id='header_right_group']" position="inside">
+                <field name="amazon_fee_invoice_instance_id"
+                       groups="sdlc_amazon_connector.group_amazon_manager"
+                       invisible="move_type not in ('in_invoice', 'in_refund')"/>
+                <field name="amazon_einvoice_uuid"
+                       invisible="not amazon_fee_invoice_instance_id"/>
+                <field name="amazon_einvoice_reference"
+                       invisible="not amazon_fee_invoice_instance_id"/>
+                <field name="amazon_fee_close_move_id"
+                       invisible="not amazon_fee_close_move_id"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

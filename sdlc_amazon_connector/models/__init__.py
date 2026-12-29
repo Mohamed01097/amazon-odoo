@@ -41,3 +41,4 @@ from . import amazon_transaction_date_review
 from . import amazon_advertising_reconcile
 from . import amazon_fee_invoice
 from . import amazon_inventory_reimbursement
+from . import amazon_bank_match

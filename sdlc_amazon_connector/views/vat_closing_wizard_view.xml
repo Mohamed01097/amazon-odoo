@@ -1,0 +1,37 @@
+<odoo>
+    <record id="amazon_vat_closing_wizard_form" model="ir.ui.view">
+        <field name="name">amazon.vat.closing.wizard.form</field>
+        <field name="model">amazon.vat.closing.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Create VAT Closing Entry">
+                <group>
+                    <field name="company_id" invisible="1"/>
+                    <field name="date_from"/>
+                    <field name="date_to"/>
+                    <field name="journal_id"/>
+                    <field name="payable_account_id"/>
+                    <field name="partner_id"/>
+                </group>
+                <footer>
+                    <button name="action_create_closing_entry" type="object"
+                            string="Create Draft Closing Entry" class="btn-primary"/>
+                    <button string="Close" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="amazon_vat_closing_wizard_action" model="ir.actions.act_window">
+        <field name="name">VAT Closing</field>
+        <field name="res_model">amazon.vat.closing.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <menuitem id="amazon_vat_closing_menu"
+              parent="amazon_accounting_menu"
+              name="VAT Closing (Draft)"
+              action="amazon_vat_closing_wizard_action"
+              groups="account.group_account_user"
+              sequence="14"/>
+</odoo>

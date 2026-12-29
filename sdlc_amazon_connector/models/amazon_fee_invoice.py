@@ -15,6 +15,16 @@ class AmazonInstanceFeeInvoice(models.Model):
              'a document the tax authority would accept.\n\n'
              'Leave empty to disable the transfer entirely.',
     )
+    amazon_fee_invoice_clearing_account_id = fields.Many2one(
+        'account.account', string='Amazon Fee Invoice Clearing Account',
+        check_company=True, ondelete='restrict',
+        domain="[('company_ids', 'in', [company_id])]",
+        help='The intermediate account (201102 in the Egyptian chart) that an '
+             'Amazon electronic fee invoice is booked to INSTEAD of the fee '
+             'expense, because the expense was already recognised from the '
+             'settlement report. Closing the invoice returns this account to '
+             'zero.',
+    )
     amazon_fee_supplier_partner_id = fields.Many2one(
         'res.partner', string='Amazon Fee Supplier',
         help='The Amazon entity that issues electronic fee invoices. Used to '
@@ -75,6 +85,17 @@ class AccountMoveFeeInvoice(models.Model):
     amazon_fee_vat_move_id = fields.Many2one(
         'account.move', string='Fee VAT Transfer Entry',
         ondelete='set null', copy=False, readonly=True,
+    )
+    amazon_fee_close_move_id = fields.Many2one(
+        'account.move', string='Fee Invoice Closing Entry',
+        ondelete='set null', copy=False, readonly=True,
+        help='The entry that settles this fee invoice against the fees the '
+             'settlement already deducted.',
+    )
+    amazon_fee_close_source_id = fields.Many2one(
+        'account.move', string='Closes Fee Invoice',
+        ondelete='set null', copy=False, readonly=True,
+        help='On a closing entry: the Amazon fee invoice it settles.',
     )
 
     def init(self):
@@ -240,3 +261,143 @@ class AccountMoveFeeInvoice(models.Model):
             'res_id': move.id,
             'view_mode': 'form',
         }
+
+    def action_close_fee_invoice(self):
+        """Close an Amazon electronic fee invoice against the settlement.
+
+        AMAZON-V9.5 (spec item 5, example 6). The fees were already deducted
+        from Amazon's payout and recognised as expense (with their VAT in
+        Pending Input VAT) when the settlement entry was created. The invoice
+        that arrives weeks later is therefore only a document: it is booked
+        to the clearing account instead of an expense, and this entry then
+
+            Dr Vendor payable        invoice total      (the bill is paid)
+            Cr Fee invoice clearing  amount before VAT  (returns to zero)
+            Cr Pending Input VAT     VAT                (leaves the pending)
+
+        A credit note posts the mirror image. The entry is left in Draft; once
+        it is posted the payable lines of the invoice and of this entry are
+        reconciled automatically.
+        """
+        self.ensure_one()
+        instance = self.amazon_fee_invoice_instance_id
+        if not instance:
+            raise UserError(_('This document is not an Amazon fee e-invoice.'))
+        instance._check_amazon_manager_access()
+        if not (
+            self.env.su
+            or self.env.user.has_group('account.group_account_user')
+            or self.env.user.has_group('account.group_account_manager')
+        ):
+            raise AccessError(_('Closing a fee invoice requires accounting rights.'))
+        if self.state != 'posted':
+            raise UserError(_('Validate the electronic invoice before closing it.'))
+        if self.amazon_fee_close_move_id or self.amazon_fee_vat_transferred:
+            raise UserError(_(
+                'This fee invoice has already been closed or its VAT already '
+                'released. Closing it again would release the same pending VAT '
+                'twice.'))
+        clearing = instance.amazon_fee_invoice_clearing_account_id
+        pending = instance.amazon_pending_input_tax_account_id
+        if not clearing or not pending:
+            raise UserError(_(
+                'Configure the Fee Invoice Clearing account and the Pending '
+                'Input VAT account on %(instance)s first.',
+                instance=instance.display_name))
+        currency = self.company_id.currency_id
+        if self.currency_id != currency:
+            raise UserError(_(
+                'Fee invoices in a foreign currency are not supported here.'))
+        # Guard against the duplicate the spec warns about: booking the
+        # invoice to an expense account recognises the fee a second time.
+        expense_lines = self.invoice_line_ids.filtered(
+            lambda l: l.display_type == 'product'
+            and l.account_id.account_type in (
+                'expense', 'expense_direct_cost', 'expense_depreciation'))
+        if expense_lines:
+            raise UserError(_(
+                'This invoice is booked to expense account %(account)s. The fee '
+                'was already expensed from the settlement report, so book the '
+                'invoice lines to the clearing account %(clearing)s instead, '
+                'otherwise the expense is recorded twice.',
+                account=expense_lines[:1].account_id.display_name,
+                clearing=clearing.display_name))
+        payable_lines = self.line_ids.filtered(
+            lambda l: l.account_id.account_type == 'liability_payable')
+        if not payable_lines:
+            raise UserError(_('The invoice has no payable line.'))
+        payable_account = payable_lines[:1].account_id
+        total = currency.round(abs(sum(payable_lines.mapped('balance'))))
+        vat = currency.round(abs(sum(
+            self.line_ids.filtered('tax_line_id').mapped('balance'))))
+        base = currency.round(total - vat)
+        if not total:
+            raise UserError(_('The invoice total is zero; there is nothing to close.'))
+        sign = 1.0 if self.move_type == 'in_invoice' else -1.0
+        journal = instance.settlement_journal_id
+        if not journal:
+            raise UserError(_('Configure the Amazon journal on %(instance)s.',
+                              instance=instance.display_name))
+
+        def side(amount, debit):
+            amount = amount * sign
+            positive = amount >= 0
+            amount = abs(amount)
+            return {'debit': amount if positive == debit else 0.0,
+                    'credit': amount if positive != debit else 0.0}
+
+        lines = [
+            (0, 0, dict(side(total, True), **{
+                'name': _('Fee invoice settled -- %s', self.name),
+                'account_id': payable_account.id,
+                'partner_id': self.partner_id.id})),
+            (0, 0, dict(side(base, False), **{
+                'name': _('Fee invoice clearing -- %s', self.name),
+                'account_id': clearing.id,
+                'partner_id': self.partner_id.id})),
+        ]
+        if vat:
+            lines.append((0, 0, dict(side(vat, False), **{
+                'name': _('Pending fee VAT released -- %s', self.name),
+                'account_id': pending.id,
+                'partner_id': self.partner_id.id})))
+        move = self.env['account.move'].sudo().create({
+            'move_type': 'entry',
+            'journal_id': journal.id,
+            'company_id': self.company_id.id,
+            'date': self.invoice_date or self.date,
+            'ref': _('Amazon fee invoice closed: %(doc)s', doc=self.name),
+            'amazon_fee_close_source_id': self.id,
+            'line_ids': lines,
+        })
+        self.sudo().write({
+            'amazon_fee_close_move_id': move.id,
+            # Blocks the older Pending -> Recoverable transfer: both release
+            # the same pending VAT.
+            'amazon_fee_vat_transferred': True,
+            'amazon_fee_vat_move_id': move.id,
+        })
+        self.message_post(body=_(
+            'Amazon fee invoice closed by %(user)s: payable %(total)s, clearing '
+            '%(base)s, pending VAT %(vat)s. Draft entry %(entry)s created.',
+            user=self.env.user.display_name, total=total, base=base, vat=vat,
+            entry=move.name))
+        return {
+            'type': 'ir.actions.act_window', 'name': _('Fee Invoice Closing'),
+            'res_model': 'account.move', 'res_id': move.id, 'view_mode': 'form',
+        }
+
+    def _post(self, soft=True):
+        posted = super()._post(soft=soft)
+        for move in posted.filtered('amazon_fee_close_source_id'):
+            source = move.amazon_fee_close_source_id
+            for account in (move.line_ids | source.line_ids).mapped('account_id'):
+                if not account.reconcile:
+                    continue
+                pair = (move.line_ids | source.line_ids).filtered(
+                    lambda l, a=account: l.account_id == a
+                    and l.parent_state == 'posted' and not l.reconciled)
+                if len(pair.mapped('move_id')) == 2 and sum(pair.mapped('balance')) == 0.0:
+                    pair.reconcile()
+        return posted
+
