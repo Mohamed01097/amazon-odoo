@@ -410,6 +410,20 @@ class AmazonDateRangeUploadWizard(models.TransientModel):
                 progressed = True
                 break
 
+        # AMAZON-V9.1: a multi-quantity shipment is ONE settlement event but
+        # SEVERAL Date Range rows (one per unit), so no single row ever equals
+        # the event total and the evidence tiers find no candidate. When
+        # nothing at all could be compared, and EVERY Date Range row for this
+        # order/SKU falls in the same Cairo month and on the same side of the
+        # Cut-Off, any of them yields the identical journal entry, so the
+        # earliest is taken. If the rows differ in accounting outcome the
+        # event stays unresolved and goes to manual review.
+        all_stamps = [event['stamp'] for event in report_events]
+        if all_stamps and not self._is_ambiguous(all_stamps, instance):
+            for key, info in candidates.items():
+                if key not in resolved and not info['events']:
+                    resolved[key] = min(report_events, key=lambda e: e['stamp'])
+
         unresolved = {}
         for key, info in candidates.items():
             if key in resolved:

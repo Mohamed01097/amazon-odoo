@@ -17,4 +17,24 @@
             </form>
         </field>
     </record>
+
+    <record id="amazon_date_range_upload_server_action" model="ir.actions.server">
+        <field name="name">Upload Date Range Report</field>
+        <field name="model_id" ref="model_amazon_instance"/>
+        <field name="state">code</field>
+        <field name="code">
+instance = env['amazon.instance'].search(
+    [('company_id', '=', env.company.id)], limit=1)
+if not instance:
+    raise UserError(env._('There is no Amazon instance for the current company.'))
+action = instance.action_open_date_range_upload_wizard()
+        </field>
+    </record>
+
+    <menuitem id="amazon_date_range_upload_menu"
+              parent="amazon_accounting_menu"
+              name="Upload Date Range Report"
+              action="amazon_date_range_upload_server_action"
+              groups="sdlc_amazon_connector.group_amazon_manager"
+              sequence="13"/>
 </odoo>

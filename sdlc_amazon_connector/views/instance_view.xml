@@ -145,7 +145,7 @@
                                     groups="sdlc_amazon_connector.group_amazon_manager"/>
                             <field name="settlement_cod_collected_vat"/>
                             <field name="settlement_seller_rewards_vat"/>
-                            <field name="amazon_analytic_precision" invisible="1"/>
+                            <field name="analytic_precision" invisible="1"/>
                             <field name="amazon_analytic_distribution"
                                    widget="analytic_distribution"
                                    options="{'product_field': False, 'business_domain': 'general', 'account_field': False}"/>

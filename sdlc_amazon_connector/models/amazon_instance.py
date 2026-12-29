@@ -549,7 +549,7 @@ class AmazonInstance(models.Model):
              'Empty by default, so existing instances keep posting exactly as '
              'they do today.',
     )
-    amazon_analytic_precision = fields.Integer(
+    analytic_precision = fields.Integer(
         string='Analytic Precision',
         default=lambda self: self.env['decimal.precision'].precision_get(
             'Percentage Analytic'),
