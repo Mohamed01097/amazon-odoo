@@ -1259,6 +1259,10 @@ class AmazonSettlementReport(models.Model):
         values_list = []
         tax_totals = {}
         rate = self.instance_id.settlement_tax_rate
+        grid_base, grid_tax = (
+            instance._settlement_sales_tax_grid_tags()
+            if instance.settlement_apply_tax_grids else ([], [])
+        )
         for key in order:
             bucket = buckets[key]
             foreign = bool(bucket['values'].get('currency_id'))
@@ -1296,6 +1300,8 @@ class AmazonSettlementReport(models.Model):
             )
             if bucket['analytic']:
                 item['analytic_distribution'] = bucket['analytic']
+            if taxed and bucket['treatment'] == 'sales_vat' and grid_base:
+                item['tax_tag_ids'] = [Command.set(grid_base)]
             if foreign:
                 item['amount_currency'] = net_currency
             if company_currency.is_zero(net) and (not foreign or self.currency_id.is_zero(net_currency)):
@@ -1322,6 +1328,8 @@ class AmazonSettlementReport(models.Model):
                     'currency_id': totals['currency_id'],
                     'amount_currency': totals['amount_currency'],
                 })
+            if grid_tax and totals['account'] == instance.amazon_tax_account_id:
+                tax_item['tax_tag_ids'] = [Command.set(grid_tax)]
             values_list.append(tax_item)
         return values_list, ambiguous_count
 

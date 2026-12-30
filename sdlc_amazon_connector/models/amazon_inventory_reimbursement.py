@@ -115,18 +115,6 @@ class AmazonInventoryReimbursement(models.Model):
              'belongs to the period handled by the opening balance rather '
              'than by ongoing processing.')
 
-    scrap_quantity = fields.Float(
-        string='Quantity To Write Off',
-        help='Units to move out of the FBA sellable location as lost. Defaults '
-             'to the reported quantity; set it when Amazon did not state one.')
-    scrap_override_reason = fields.Text(
-        string='Override Reason',
-        help='Required when an inventory adjustment for the same SKU was '
-             'already applied, to confirm this is a different loss.')
-    scrap_picking_id = fields.Many2one(
-        'stock.picking', string='Write-off Transfer', readonly=True,
-        copy=False, ondelete='set null')
-
     _sql_constraints = [
         ('line_unique', 'unique(line_id)',
          'This settlement line has already been recorded as a reimbursement '
@@ -222,61 +210,3 @@ class AmazonInventoryReimbursement(models.Model):
                 'reviewed_on': fields.Datetime.now(),
             })
         return True
-
-    def action_write_off_quantity(self):
-        """Move the reimbursed units out of FBA stock, as a deliberate act.
-
-        AMAZON-V9.6 (spec example 8: "take the quantity out of the Amazon
-        warehouse as scrap"). Importing a reimbursement never moves stock,
-        because Amazon can reinstate a unit it paid for. This button is the
-        manager's explicit decision, taken per event and once only, for a
-        reason code that implies a physical loss. The money side is already
-        posted from the settlement (500105); this is only the quantity.
-        """
-        for event in self:
-            instance = event.instance_id
-            instance._check_amazon_manager_access()
-            if event.scrap_picking_id:
-                raise UserError(_('The quantity of this reimbursement was already written off (%s).',
-                                  event.scrap_picking_id.name))
-            if event.stock_implication != 'possible':
-                raise UserError(_(
-                    'This reason code does not imply a lost or damaged unit, so '
-                    'there is no quantity to write off.'))
-            quantity = event.scrap_quantity or event.quantity
-            if quantity <= 0:
-                raise UserError(_(
-                    'Enter the quantity to write off: Amazon did not state one '
-                    'on this reimbursement row.'))
-            product = event.line_id.odoo_product_id
-            if not product:
-                raise UserError(_('The SKU %s is not mapped to an Odoo product.', event.sku))
-            applied = self.env['amazon.fba.inventory.adjustment'].sudo().search([
-                ('instance_id', '=', instance.id), ('sku', '=', event.sku),
-                ('event_category', 'in', ('lost', 'damaged', 'destroyed')),
-                ('linked_stock_move_id', '!=', False)], limit=1)
-            if applied and not (event.scrap_override_reason or '').strip():
-                raise UserError(_(
-                    'An inventory loss for %(sku)s was already applied from the '
-                    'adjustment report (%(key)s). Writing off this reimbursement '
-                    'too may count the same units twice. If it is a different '
-                    'loss, record the reason in Override Reason first.',
-                    sku=event.sku, key=applied.event_key))
-            service = self.env['amazon.phase7.stock.service']
-            picking = service._create_picking(
-                instance, product, quantity, instance.fba_sellable_location_id,
-                instance.fba_disposal_location_id,
-                'REIMB-%s' % event.id, 'inventory_lost', True)
-            event.write({
-                'scrap_picking_id': picking.id,
-                'scrap_quantity': quantity,
-                'state': 'reviewed',
-                'review_note': (event.review_note or '') + _(
-                    '\nQuantity %(qty)s written off by %(user)s (%(picking)s).',
-                    qty=quantity, user=self.env.user.display_name,
-                    picking=picking.name),
-                'reviewed_by_id': self.env.user.id,
-                'reviewed_on': fields.Datetime.now(),
-            })
-        return True
-

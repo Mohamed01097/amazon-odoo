@@ -28,20 +28,20 @@
             <form string="Amazon Instance">
                 <header>
                     <button name="action_test_connection" type="object" string="Test Connection" class="btn-primary" groups="sdlc_amazon_connector.group_amazon_manager"/>
-                    <button name="action_full_sync" type="object" string="Full Sync" class="btn-warning" icon="fa-refresh" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_full_sync" type="object" invisible="1" string="Full Sync" class="btn-warning" icon="fa-refresh" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_sync_products" type="object" string="Sync Products" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_open_product_setup_wizard" type="object" string="Product Setup" class="btn-secondary" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_link_products_by_sku" type="object" string="Link Existing Products by SKU" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_create_missing_odoo_products" type="object" string="Create Missing Odoo Products" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_import_orders" type="object" string="Import Orders" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_sync_order_statuses" type="object" string="Sync Order Statuses" groups="sdlc_amazon_connector.group_amazon_manager"/>
-                    <button name="action_export_stock" type="object" string="Export Stock" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_export_stock" type="object" invisible="1" string="Export Stock" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_stock" type="object" string="Reconcile FBA Inventory" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_open_opening_balance_wizard" type="object" string="FBA Opening Balance" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_open_date_range_upload_wizard" type="object" string="Upload Date Range Report" groups="sdlc_amazon_connector.group_amazon_manager"/>
-                    <button name="action_update_prices" type="object" string="Push Prices" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_update_prices" type="object" invisible="1" string="Push Prices" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_pull_prices" type="object" string="Pull Prices (Amazon→Odoo)" groups="sdlc_amazon_connector.group_amazon_manager"/>
-                    <button name="action_export_all_products" type="object" string="Export Products" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_export_all_products" type="object" invisible="1" string="Export Products" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_import_settlement_reports" type="object" string="Import Settlements" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_check_canceled_orders" type="object" string="Check Cancellations" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_import_removal_orders" type="object" string="Import Removals" groups="sdlc_amazon_connector.group_amazon_manager"/>
@@ -192,6 +192,8 @@
                             <field name="fba_disposal_location_id"/>
                             <field name="fba_removal_return_partner_id" context="{'default_company_id': company_id}"/>
                             <field name="return_stock_policy"/>
+                            <field name="block_zero_cost_fba_sales"/>
+                            <field name="settlement_apply_tax_grids"/>
                             <field name="adjustment_stock_policy"/>
                             <field name="inventory_reconciliation_enabled"/>
                             <field name="last_inventory_audit_at"/>

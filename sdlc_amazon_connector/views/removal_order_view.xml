@@ -27,7 +27,7 @@
         <field name="arch" type="xml">
             <form string="FBA Removal Order">
                 <header>
-                    <button name="action_submit_to_amazon" type="object" string="Submit Feed" class="btn-primary" invisible="state not in ('draft', 'failed')" groups="sdlc_amazon_connector.group_amazon_manager"/>
+                    <button name="action_submit_to_amazon" type="object" string="Submit Feed" class="btn-primary" invisible="1" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_check_status" type="object" string="Queue Status Refresh" invisible="state in ('draft', 'queued', 'cancelled')" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <button name="action_cancel" type="object" string="Cancel Draft" invisible="state != 'draft'" groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <field name="state" widget="statusbar"/>

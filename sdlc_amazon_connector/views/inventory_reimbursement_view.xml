@@ -39,11 +39,6 @@
                             string="No Action Needed"
                             invisible="state != 'recorded'"
                             groups="sdlc_amazon_connector.group_amazon_manager"/>
-                    <button name="action_write_off_quantity" type="object"
-                            string="Write Off Quantity"
-                            confirm="This moves the units out of the FBA sellable location as lost. Do it only when the unit is really gone: Amazon may reinstate it later. Continue?"
-                            invisible="stock_implication != 'possible' or scrap_picking_id"
-                            groups="sdlc_amazon_connector.group_amazon_manager"/>
                     <field name="state" widget="statusbar"/>
                 </header>
                 <sheet>
@@ -71,12 +66,6 @@
                             <field name="quantity" readonly="1"/>
                             <field name="pre_cutoff" readonly="1"/>
                         </group>
-                    </group>
-                    <group string="Quantity write-off (optional, manual)"
-                           invisible="stock_implication != 'possible'">
-                        <field name="scrap_quantity" readonly="scrap_picking_id"/>
-                        <field name="scrap_override_reason" readonly="scrap_picking_id"/>
-                        <field name="scrap_picking_id"/>
                     </group>
                     <group string="What Amazon said">
                         <field name="reason_code" readonly="1"/>

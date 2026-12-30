@@ -13,6 +13,8 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import requests
 from requests.exceptions import ConnectionError as ReqConnectionError, Timeout
 
+from odoo.exceptions import UserError
+
 _logger = logging.getLogger(__name__)
 
 # Retry config
@@ -107,7 +109,28 @@ FEED_INVOICE_UPLOAD = 'UPLOAD_VAT_INVOICE'
 FEED_FBA_CREATE_REMOVAL = 'POST_FLAT_FILE_FBA_CREATE_REMOVAL'
 
 
+# AMAZON-V11.19: Odoo never writes to the Amazon account except for FBA
+# inbound shipments and report requests (spec v7, item 11: "Amazon from Odoo:
+# FBA shipments only, everything else is read-only"). Reading (GET), the LWA
+# token call and report downloads are not writes. Everything else -- listings,
+# prices, inventory feeds, fulfilment/removal orders, feed documents -- is
+# refused here, in the one function every SP-API call goes through.
+AMAZON_WRITE_PATH_ALLOWLIST = ('/reports/', '/inbound/fba/')
+
+
 class AmazonAPI():
+
+    @staticmethod
+    def _assert_write_allowed(method, url):
+        if str(method).upper() == 'GET':
+            return
+        path = urlsplit(str(url)).path
+        if any(prefix in path for prefix in AMAZON_WRITE_PATH_ALLOWLIST):
+            return
+        raise UserError(
+            "Blocked: Odoo is read-only towards Amazon except for FBA inbound "
+            "shipments and report requests (%s %s)." % (str(method).upper(), path)
+        )
 
     # ══════════════════════════════════════════════════
     # SP-API requests
@@ -328,6 +351,7 @@ class AmazonAPI():
         method = method.upper()
         if method not in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE'):
             raise ValueError("Unsupported HTTP method: %s" % method)
+        self._assert_write_allowed(method, url)
 
         # Retry with exponential backoff for transient failures
         last_exc = None
@@ -1013,6 +1037,7 @@ class AmazonAPI():
 
     def upload_feed_document(self, upload_url, content, content_type='text/xml; charset=UTF-8', instance=None):
         """Upload feed content to pre-signed S3 URL."""
+        raise UserError("Blocked: feed uploads to Amazon are disabled (read-only integration).")
         headers = {'Content-Type': content_type}
         body = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
         safe_url = self._safe_url_for_log(upload_url)

@@ -42,3 +42,4 @@ from . import test_v8_monthly_clearing_and_aggregation
 from . import test_v9_event_matching_and_reset
 from . import test_v9_p1_accounting_and_inventory
 from . import test_v9_3_final  # noqa
+from . import test_v11_19_v7

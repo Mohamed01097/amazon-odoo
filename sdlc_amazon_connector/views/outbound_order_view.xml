@@ -29,7 +29,7 @@
             <form string="MCF Outbound Order">
                 <header>
                     <button name="action_create_from_sale_order" type="object" string="Load from Sale Order" invisible="not sale_order_id or line_ids"/>
-                    <button name="action_submit_to_amazon" type="object" string="Submit to Amazon" class="btn-primary" invisible="state != 'draft'"/>
+                    <button name="action_submit_to_amazon" type="object" string="Submit to Amazon" class="btn-primary" invisible="1"/>
                     <button name="action_check_status" type="object" string="Check Status" invisible="state in ('draft','delivered','cancelled')"/>
                     <button name="action_cancel" type="object" string="Cancel" invisible="state in ('delivered','cancelled')"/>
                     <field name="state" widget="statusbar"/>

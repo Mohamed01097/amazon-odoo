@@ -580,6 +580,15 @@ class AmazonFbaSaleStockEvent(models.Model):
                 "WH/Stock and negative stock were not used.",
                 self.sku, delta, available,
             ))
+        if self.instance_id.block_zero_cost_fba_sales and float_compare(
+            self.product_id.sudo().with_company(self.company_id).standard_price, 0.0,
+            precision_rounding=0.0001,
+        ) <= 0:
+            raise UserError(_(
+                "Zero cost FBA product %s: enter the product cost (or an approved cost) before "
+                "this sale can be deducted from stock. The import itself continues.",
+                self.sku,
+            ))
         picking = self.env['stock.picking'].sudo().with_company(self.company_id).create({
             'picking_type_id': picking_type.id,
             'location_id': source.id,
@@ -991,13 +1000,14 @@ class AmazonFbaSaleStockEvent(models.Model):
         except Exception as exc:
             message = str(exc)
             self.invalidate_recordset()
-            insufficient = 'Insufficient FBA Sellable stock' in message
+            zero_cost = message.startswith('Zero cost FBA product')
+            insufficient = 'Insufficient FBA Sellable stock' in message or zero_cost
             attempts = self.attempt_count + 1
             terminal = attempts >= self.max_attempts
             if insufficient:
                 values = {
                     'state': 'manual_review', 'next_run_at': False,
-                    'last_error_code': 'INSUFFICIENT_FBA_SELLABLE_STOCK',
+                    'last_error_code': 'ZERO_COST_PRODUCT' if zero_cost else 'INSUFFICIENT_FBA_SELLABLE_STOCK',
                     'last_error_message': message[:5000],
                     'last_activity_at': fields.Datetime.now(),
                     'attempt_count': attempts,

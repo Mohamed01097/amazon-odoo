@@ -406,6 +406,27 @@ class TestAmazonFbaSaleStock(TransactionCase):
             ('state', '=', 'manual_review'),
         ]))
 
+    def test_18b_zero_cost_blocked_when_enabled_import_unaffected(self):
+        self.instance.block_zero_cost_fba_sales = True
+        self.assertEqual(self.product.with_company(self.company).standard_price, 0.0)
+        _order, _line, event = self._event(5)
+        event._process_one()
+        self.assertEqual(event.state, 'manual_review')
+        self.assertEqual(event.last_error_code, 'ZERO_COST_PRODUCT')
+        self.assertFalse(event.picking_ids)
+        self.assertEqual(self._quantity(self.product, self.instance.fba_sellable_location_id), 24)
+        # once a cost is entered the same event is retried normally
+        self.product.with_company(self.company).standard_price = 10.0
+        event.action_retry()
+        event._process_one()
+        self.assertEqual(event.processed_fulfilled_qty, 5)
+
+    def test_18c_zero_cost_allowed_when_option_off(self):
+        self.assertFalse(self.instance.block_zero_cost_fba_sales)
+        _order, _line, event = self._event(5)
+        event._process_one()
+        self.assertEqual(event.processed_fulfilled_qty, 5)
+
     def test_19_removal_uses_post_sale_sellable_balance(self):
         _order, _line, event = self._event(5)
         event._process_one()

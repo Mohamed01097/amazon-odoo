@@ -295,6 +295,12 @@ class AmazonInstance(models.Model):
             "post-cutover event-owned stock movement already exists."
         ),
     )
+    block_zero_cost_fba_sales = fields.Boolean(
+        string='Block Zero-Cost FBA Sales',
+        default=False,
+        help='Spec v7 item 3: an FBA sale of a product whose cost is zero is not deducted from '
+             'stock; the event goes to manual review (ZERO_COST_PRODUCT) and the import continues.',
+    )
     return_stock_policy = fields.Selection([
         ('informational', 'Informational Only'),
         ('event_moves', 'Legacy Event Moves (Disabled)'),
@@ -714,6 +720,30 @@ class AmazonInstance(models.Model):
              "(VAT-inclusive). If left empty the connector resolves the active "
              "14% sale tax for this company automatically.",
     )
+    settlement_apply_tax_grids = fields.Boolean(
+        string='Apply Tax Grids To Settlement Sales',
+        default=False,
+        help='Spec v7 item 5: put the tax report tags (grids) of the Amazon Customer Sales Tax on '
+             'the VAT-inclusive revenue lines (base) and on the VAT account line (tax) of the '
+             'settlement entry, without Odoo recomputing any tax. Refunds use the same tags with '
+             'the opposite sign. Fee and opening entries never get grids.',
+    )
+
+    def _settlement_sales_tax_grid_tags(self):
+        """(base tag ids, tax tag ids) of the sales tax invoice repartition."""
+        self.ensure_one()
+        tax = self.amazon_sales_tax_id or self.env['account.tax'].sudo().search([
+            ('company_id', '=', self.company_id.id), ('type_tax_use', '=', 'sale'),
+            ('amount_type', '=', 'percent'), ('amount', '=', 14.0), ('active', '=', True),
+        ], limit=1)
+        base, vat = [], []
+        for rep in tax.sudo().invoice_repartition_line_ids:
+            if rep.repartition_type == 'base':
+                base += rep.tag_ids.ids
+            elif rep.repartition_type == 'tax':
+                vat += rep.tag_ids.ids
+        return base, vat
+
     amazon_shipping_product_id = fields.Many2one(
         'product.product', string='Amazon Shipping Product',
         domain="['|',('company_id','=',company_id),('company_id','=',False)]",
