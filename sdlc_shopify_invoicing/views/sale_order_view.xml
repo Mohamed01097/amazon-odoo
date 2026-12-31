@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_order_form_shopify_invoice" model="ir.ui.view">
+        <field name="name">sale.order.form.shopify.invoice</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.view_order_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//header" position="inside">
+                <button name="action_shopify_create_draft_invoice" type="object"
+                        string="Shopify: Create Draft Invoice"
+                        invisible="not shopify_order_gid or state != 'sale' or shopify_draft_invoice_id"/>
+                <field name="shopify_order_gid" invisible="1"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

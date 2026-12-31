@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_shopify_instance_form_invoicing" model="ir.ui.view">
+        <field name="name">shopify.instance.form.invoicing</field>
+        <field name="model">shopify.instance</field>
+        <field name="inherit_id" ref="sdlc_shopify_connector.view_shopify_instance_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='sales_tax_id']" position="after">
+                <field name="auto_draft_invoice_on_delivery"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>
