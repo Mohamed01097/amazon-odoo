@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_partner_form_sdlc_einvoice" model="ir.ui.view">
+        <field name="name">res.partner.form.sdlc.einvoice</field>
+        <field name="model">res.partner</field>
+        <field name="inherit_id" ref="account.view_partner_property_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='property_supplier_payment_term_id']" position="after">
+                <field name="sdlc_issues_einvoice"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

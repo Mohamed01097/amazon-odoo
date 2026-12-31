@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_sdlc_opening_import_form" model="ir.ui.view">
+        <field name="name">sdlc.opening.import.form</field>
+        <field name="model">sdlc.opening.import</field>
+        <field name="arch" type="xml">
+            <form string="Import Opening Entry (Draft)">
+                <group>
+                    <field name="company_id"/>
+                    <field name="journal_id"/>
+                    <field name="date"/>
+                    <field name="difference_account_id"/>
+                    <field name="default_partner_id"/>
+                    <field name="file" filename="filename"/>
+                    <field name="filename" invisible="1"/>
+                </group>
+                <p class="text-muted">The entry is always created as Draft, never posted. Empty
+                accounts are reported as missing, not zero. The same file cannot be imported twice.</p>
+                <footer>
+                    <button string="Import as Draft" name="action_import" type="object" class="btn-primary"/>
+                    <button string="Cancel" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="action_sdlc_opening_import" model="ir.actions.act_window">
+        <field name="name">Import Opening Entry</field>
+        <field name="res_model">sdlc.opening.import</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+    <record id="view_sdlc_opening_import_log_list" model="ir.ui.view">
+        <field name="name">sdlc.opening.import.log.list</field>
+        <field name="model">sdlc.opening.import.log</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="create_date"/>
+                <field name="company_id"/>
+                <field name="filename"/>
+                <field name="move_id"/>
+                <field name="note"/>
+            </list>
+        </field>
+    </record>
+    <record id="action_sdlc_opening_import_log" model="ir.actions.act_window">
+        <field name="name">Opening Import Log</field>
+        <field name="res_model">sdlc.opening.import.log</field>
+        <field name="view_mode">list</field>
+    </record>
+    <menuitem id="menu_sdlc_opening_import" name="Import Opening Entry"
+              parent="account.menu_finance_entries" action="action_sdlc_opening_import"
+              groups="account.group_account_manager" sequence="95"/>
+    <menuitem id="menu_sdlc_opening_import_log" name="Opening Import Log"
+              parent="account.menu_finance_entries" action="action_sdlc_opening_import_log"
+              groups="account.group_account_manager" sequence="96"/>
+</odoo>
