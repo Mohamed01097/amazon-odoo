@@ -1,0 +1,13 @@
+<odoo>
+    <record id="view_company_form_sdlc_stock_guards" model="ir.ui.view">
+        <field name="name">res.company.form.sdlc.stock.guards</field>
+        <field name="model">res.company</field>
+        <field name="inherit_id" ref="base.view_company_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='currency_id']" position="after">
+                <field name="block_negative_stock"/>
+                <field name="block_zero_cost_moves"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

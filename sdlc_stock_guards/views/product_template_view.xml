@@ -1,0 +1,12 @@
+<odoo>
+    <record id="product_template_form_sdlc_stock_guards" model="ir.ui.view">
+        <field name="name">product.template.form.sdlc.stock.guards</field>
+        <field name="model">product.template</field>
+        <field name="inherit_id" ref="stock.product_template_form_view_procurement_button"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='categ_id']" position="after">
+                <field name="sdlc_zero_cost_approval" groups="stock.group_stock_manager"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>
