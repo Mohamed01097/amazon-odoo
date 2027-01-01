@@ -69,3 +69,13 @@ class TestV1121Phase7CronBudget(_Base):
                             'state': 'pending'})
             done = Job.cron_process_jobs()
         self.assertLessEqual(done, 3)
+
+
+@tagged('post_install', '-at_install', 'amazon_v1121_onebox')
+class TestV1121OneBoxWizard(_Base):
+    def test_packing_group_is_selectable_when_option_has_several_groups(self):
+        """The action only pre-fills the group when there is exactly one, so the
+        field must stay editable for options that carry several packing groups."""
+        field = self.env['amazon.fba.packing.group.one.box.wizard']._fields['packing_group_id']
+        self.assertFalse(field.readonly)
+        self.assertTrue(field.required)

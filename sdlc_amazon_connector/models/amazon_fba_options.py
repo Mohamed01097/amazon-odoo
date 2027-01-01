@@ -495,7 +495,7 @@ class AmazonFbaPackingGroupOneBoxWizard(models.TransientModel):
         'amazon.fba.packing.option', required=True, readonly=True, ondelete='cascade',
     )
     packing_group_id = fields.Many2one(
-        'amazon.fba.packing.group', required=True, readonly=True,
+        'amazon.fba.packing.group', required=True,
         domain="[('packing_option_id', '=', packing_option_id)]",
     )
     item_count = fields.Integer(compute='_compute_item_count')
