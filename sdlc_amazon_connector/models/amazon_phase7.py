@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 import json
+from time import monotonic as _monotonic
 import logging
 from datetime import datetime, time, timedelta, timezone
 from xml.etree import ElementTree
@@ -1644,9 +1645,20 @@ class AmazonPhase7Job(models.Model):
         return self.env[self.source_model].sudo().browse(self.source_id).exists()
 
     @api.model
-    def cron_process_jobs(self, limit=10):
+    def cron_process_jobs(self, limit=3, time_budget_seconds=120):
+        """Process a few durable jobs per run and stop early on a time budget.
+
+        11.21.0: the scheduler used to drain up to 10 jobs (report downloads for every
+        active instance) inside one cron transaction; a long run held the cron
+        worker and row locks for 20+ minutes and froze all other crons and user
+        actions. A small limit plus a wall-clock budget keeps each run short; the
+        remaining jobs are picked up by the next 5-minute run.
+        """
         processed = 0
+        started = _monotonic()
         for _index in range(limit):
+            if processed and _monotonic() - started >= time_budget_seconds:
+                break
             now = fields.Datetime.now()
             self.env.cr.execute("""
                 SELECT id FROM amazon_phase7_job

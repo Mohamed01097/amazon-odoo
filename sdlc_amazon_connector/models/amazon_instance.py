@@ -2273,10 +2273,23 @@ class AmazonInstance(models.Model):
         """Return a bounded order import window for a new async job."""
         self.ensure_one()
         now = fields.Datetime.now()
-        if self.initial_order_import_from:
+        overlap = self.order_import_overlap_minutes if self.order_import_overlap_minutes is not None else 10
+        if self.initial_order_import_from and self.initial_order_import_to:
+            # Bounded one-time back-fill window: always exactly [from, to].
+            date_from = self.initial_order_import_from
+        elif self.initial_order_import_from and self.last_order_sync:
+            # Open-ended start instant (no "to"): it only seeds the FIRST window.
+            # Once a job has drained a window, last_order_sync moves forward and
+            # every later window starts from it (minus overlap). Without this the
+            # window restarted at the initial instant forever, hit the per-job cap
+            # on the same first orders and never advanced last_order_sync.
+            date_from = max(
+                self.initial_order_import_from,
+                self.last_order_sync - timedelta(minutes=overlap),
+            )
+        elif self.initial_order_import_from:
             date_from = self.initial_order_import_from
         elif self.last_order_sync:
-            overlap = self.order_import_overlap_minutes if self.order_import_overlap_minutes is not None else 10
             date_from = self.last_order_sync - timedelta(minutes=overlap)
         else:
             date_from = now - timedelta(days=30)

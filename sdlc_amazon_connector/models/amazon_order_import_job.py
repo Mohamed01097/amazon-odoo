@@ -52,6 +52,7 @@ class AmazonOrderImportJob(models.Model):
         ('partial', 'Partial'),
         ('capped', 'Capped — Continuation Pending'),
         ('superseded', 'Superseded by Production Cutover'),
+        ('continued', 'Continued — Window Drained'),
         ('failed', 'Failed'),
     ], default='draft', required=True, index=True)
 
@@ -203,7 +204,7 @@ class AmazonOrderImportJob(models.Model):
 
     def _process_next_batch(self):
         self.ensure_one()
-        if self.state in ('done', 'partial', 'failed', 'superseded'):
+        if self.state in ('done', 'partial', 'failed', 'superseded', 'continued'):
             return False
 
         now = fields.Datetime.now()
@@ -811,6 +812,17 @@ class AmazonOrderImportJob(models.Model):
         })
         if self.effective_date_to or self.date_to:
             self.instance_id.last_order_sync = self.effective_date_to or self.date_to
+        # A continuation drained the frozen window: retire every capped ancestor so
+        # the next cron run opens a fresh window from last_order_sync instead of
+        # resuming the same stale pagination token again (duplicate jobs, cursor
+        # never moving).
+        ancestor = self.continuation_of_id
+        seen = set()
+        while ancestor and ancestor.id not in seen:
+            seen.add(ancestor.id)
+            if ancestor.state == 'capped':
+                ancestor.write({'state': 'continued', 'next_token': False})
+            ancestor = ancestor.continuation_of_id
         summary = self._summary()
         if self.sync_log_id:
             if state == 'partial':

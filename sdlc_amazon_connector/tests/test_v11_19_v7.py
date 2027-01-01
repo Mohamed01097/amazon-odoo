@@ -101,3 +101,112 @@ class TestV1120TaxGrids(V9Case):
         # fee lines and the clearing line never carry grids
         self.assertFalse((lines - vat - tagged_base).mapped('tax_tag_ids'))
         self.assertAlmostEqual(sum(lines.mapped('debit')), sum(lines.mapped('credit')), places=2)
+
+
+@tagged('post_install', '-at_install', 'amazon_v1119')
+class TestV1119OfflineLockSimulation(TransactionCase):
+    """Simulation: every Amazon write path is exercised with the network intercepted.
+
+    No real connection is made: requests.* are replaced by a recorder. The
+    test passes only if no write request (other than report requests and FBA
+    inbound) reaches the (fake) network.
+    """
+
+    def test_all_write_paths_never_reach_network(self):
+        import json
+        from unittest.mock import patch, MagicMock
+        instance = self.env['amazon.instance'].create({
+            'name': 'Simulation Instance',
+            'refresh_token': 'r', 'client_id': 'c', 'client_secret': 's',
+            'aws_access_key': 'a', 'aws_secret_key': 'k',
+            'seller_id': 'SELLER1', 'marketplace_id': 'A1ZVRGNO5AYLOV',
+        })
+        product = self.env['product.product'].create({
+            'name': 'SIM product', 'default_code': 'SIM-1', 'is_storable': True,
+            'list_price': 100.0,
+        })
+        self.env['amazon.product'].create({
+            'instance_id': instance.id, 'name': 'SIM listing', 'sku': 'SIM-SKU-1', 'asin': 'B000000001',
+            'odoo_product_id': product.id, 'fulfillment_channel': 'MFN',
+        })
+        self.env['stock.quant'].with_context(inventory_mode=True).create({
+            'product_id': product.id,
+            'location_id': self.env.ref('stock.stock_location_stock').id,
+            'inventory_quantity': 5,
+        }).action_apply_inventory()
+        calls = []
+
+        def fake_response():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.ok = True
+            resp.headers = {}
+            resp.text = '{}'
+            resp.json.return_value = {}
+            return resp
+
+        def recorder(name):
+            def _rec(*args, **kwargs):
+                if name == 'request':
+                    method, url = args[0], args[1]
+                else:
+                    method, url = name.upper(), args[0] if args else kwargs.get('url')
+                calls.append((str(method).upper(), str(url)))
+                return fake_response()
+            return _rec
+
+        api = AmazonAPI()
+        results = []
+
+        def attempt(label, fn):
+            before = len(calls)
+            try:
+                fn()
+                outcome = 'no error'
+            except UserError as exc:
+                outcome = 'BLOCKED: %s' % str(exc.args[0])[:70]
+            except Exception as exc:  # business error before any call
+                outcome = 'stopped: %s' % type(exc).__name__
+            results.append((label, outcome, calls[before:]))
+
+        with patch('requests.request', side_effect=recorder('request')), \
+                patch('requests.post', side_effect=recorder('post')), \
+                patch('requests.put', side_effect=recorder('put')), \
+                patch('requests.get', side_effect=recorder('get')), \
+                patch.object(type(instance), '_get_access_token_or_raise', return_value='FAKE'):
+            attempt('submit_feed (stock/prices)', lambda: api.submit_feed(instance, 'FAKE', 'JSON_LISTINGS_FEED', '{}', 'application/json'))
+            attempt('create_feed_document', lambda: api.create_feed_document(instance, 'FAKE'))
+            attempt('upload_feed_document', lambda: api.upload_feed_document('https://s3.example.com/u', b'x'))
+            attempt('put_listings_item', lambda: api.put_listings_item(instance, 'FAKE', 'SKU1', {}))
+            attempt('patch_listings_item', lambda: api.patch_listings_item(instance, 'FAKE', 'SKU1', {}))
+            attempt('create_fulfillment_order (MCF)', lambda: api.create_fulfillment_order(instance, 'FAKE', {}))
+            attempt('cancel_fulfillment_order (MCF)', lambda: api.cancel_fulfillment_order(instance, 'FAKE', 'F1'))
+            attempt('Export Products button', instance.action_export_all_products)
+            attempt('Update Prices button', instance.action_update_prices)
+            attempt('Export Stock button', instance.action_export_stock)
+            attempt('Full Sync button', instance.action_full_sync)
+            attempt('Update FBM status button', instance.action_update_fbm_order_status)
+            attempt('cron Export Stock', instance.cron_export_stock)
+            attempt('cron Update Prices', instance.cron_update_prices)
+            attempt('cron Full Sync', instance.cron_full_sync)
+            attempt('cron FBM status', instance.cron_update_fbm_order_status)
+            # allowed controls: reports and FBA inbound must still pass
+            attempt('ALLOWED create_report', lambda: api.create_report(instance, 'FAKE', 'GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE_V2'))
+            attempt('ALLOWED create_inbound_plan', lambda: api.create_inbound_plan(instance, 'FAKE', {}))
+
+        report = []
+        bad = []
+        for label, outcome, net in results:
+            report.append({'path': label, 'result': outcome,
+                           'network_calls': ['%s %s' % (m, u.split('amazon.com')[-1][:60]) for m, u in net]})
+            if not label.startswith('ALLOWED'):
+                for m, u in net:
+                    if m != 'GET' and 'api.amazon.com/auth' not in u \
+                            and '/reports/' not in u and '/inbound/fba/' not in u:
+                        bad.append((label, m, u))
+        with open('/tmp/amazon_lock_simulation.json', 'w') as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=1)
+        self.assertFalse(bad, 'Write calls reached the network: %s' % bad)
+        allowed = {r['path']: r for r in report}
+        self.assertTrue(allowed['ALLOWED create_report']['network_calls'])
+        self.assertTrue(allowed['ALLOWED create_inbound_plan']['network_calls'])
